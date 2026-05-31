@@ -119,7 +119,7 @@ function ensureUploadProgressBridge() {
 
 function subscribeActiveManualUploads(listener: () => void) {
   activeManualUploadListeners.add(listener);
-  return () => activeManualUploadListeners.delete(listener);
+  return () => { activeManualUploadListeners.delete(listener); };
 }
 
 export function hasActiveManualAttachmentUpload(reqId: string | null | undefined): boolean {

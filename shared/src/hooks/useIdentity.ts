@@ -9,8 +9,8 @@ export function useIdentity() {
     api.me().then(setMe).catch(() => setMe(null));
   }, []);
 
-  const identify = async (nickname: string) => {
-    const id = await api.identify(nickname);
+  const identify = async (nickname: string, adminSecret?: string | null) => {
+    const id = await api.identify(nickname, adminSecret);
     setMe(id);
     return id;
   };

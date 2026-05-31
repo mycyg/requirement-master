@@ -207,6 +207,7 @@ type %APPDATA%\yqgl\client.log
 ## 七、配置 / 凭据
 
 - 服务端 `.env`：`/srv/yqgl/app/.env`（含 LLM API key、cookie secret 等）
+- `ADMIN_CLAIM_SECRET`：管理员账号在**新设备**登录所需的口令（内网昵称模型下，不设此口令任何人输入管理员昵称即可越权）。仅告知管理员本人；已登记的管理员设备凭 client token 继续可用，留空则禁止新设备登录管理员账号
 - 客户端配置：`%APPDATA%\yqgl\config.json`（含 `server_ip / server_port / server_url / sync_root / drive_sync_root / client_token`；删了就重新走首次配置）
 - LLM 接口：DeepSeek Anthropic 兼容 `https://api.deepseek.com/anthropic`，model `deepseek-v4-pro` (主) / `deepseek-v4-flash` (快)
 - ASR：Qwen3-ASR-1.7B，常驻显存 ~5GB

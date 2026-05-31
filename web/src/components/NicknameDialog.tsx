@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { ArrowRight, UserRound } from "lucide-react";
 
-export function NicknameDialog({ onSubmit }: { onSubmit: (nickname: string) => Promise<void> | void }) {
+export function NicknameDialog({ onSubmit }: { onSubmit: (nickname: string, adminSecret?: string) => Promise<void> | void }) {
   const [value, setValue] = useState("");
+  const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -10,7 +11,7 @@ export function NicknameDialog({ onSubmit }: { onSubmit: (nickname: string) => P
     if (!value.trim()) return;
     setBusy(true); setErr(null);
     try {
-      await onSubmit(value.trim());
+      await onSubmit(value.trim(), secret.trim() || undefined);
     } catch (e: any) {
       setErr(String(e));
     } finally {
@@ -36,6 +37,14 @@ export function NicknameDialog({ onSubmit }: { onSubmit: (nickname: string) => P
           value={value}
           placeholder="比如：阿吴 / 产品-小明"
           onChange={(e) => setValue(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter") submit(); }}
+        />
+        <input
+          className="field mt-3"
+          type="password"
+          value={secret}
+          placeholder="管理员口令（仅管理员账号在新设备需要，可留空）"
+          onChange={(e) => setSecret(e.target.value)}
           onKeyDown={(e) => { if (e.key === "Enter") submit(); }}
         />
         {err && <p className="mt-3 text-sm text-red-700">{err}</p>}

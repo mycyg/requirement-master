@@ -76,7 +76,7 @@ function setActiveDeliveryDownload(requirementId: string, deliveryId: string | n
 
 function subscribeActiveDeliveryDownloads(listener: () => void) {
   activeDeliveryDownloadListeners.add(listener);
-  return () => activeDeliveryDownloadListeners.delete(listener);
+  return () => { activeDeliveryDownloadListeners.delete(listener); };
 }
 
 function setActiveDriveUpload(projectId: string, opId: string | null) {
@@ -87,7 +87,7 @@ function setActiveDriveUpload(projectId: string, opId: string | null) {
 
 function subscribeActiveDriveUploads(listener: () => void) {
   activeDriveUploadListeners.add(listener);
-  return () => activeDriveUploadListeners.delete(listener);
+  return () => { activeDriveUploadListeners.delete(listener); };
 }
 
 function setActiveDriveSync(projectId: string, opId: string | null) {
@@ -98,7 +98,7 @@ function setActiveDriveSync(projectId: string, opId: string | null) {
 
 function subscribeActiveDriveSyncs(listener: () => void) {
   activeDriveSyncListeners.add(listener);
-  return () => activeDriveSyncListeners.delete(listener);
+  return () => { activeDriveSyncListeners.delete(listener); };
 }
 
 function hasActiveProjectDriveAction(projectId: string | null | undefined): boolean {

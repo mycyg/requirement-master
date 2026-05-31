@@ -1,3 +1,5 @@
+import secrets
+
 from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -11,6 +13,7 @@ from auth import (
     issue_cookie,
     optional_current_user,
 )
+from config import settings
 from db import get_db
 from models import User
 from services.presence import forget_user
@@ -20,6 +23,8 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 class IdentifyIn(BaseModel):
     nickname: str = Field(min_length=1, max_length=64)
+    # Only needed when claiming an admin nickname on a fresh device; ignored otherwise.
+    admin_secret: str | None = Field(default=None, max_length=256)
 
 
 def _validate_nickname(nickname: str) -> str:
@@ -53,15 +58,27 @@ def identify(
     payload: IdentifyIn,
     response: Response,
     db: Session = Depends(get_db),
+    current: User | None = Depends(optional_current_user),
 ) -> IdentifyOut:
     # LAN/nickname identity model: matching a nickname reuses the existing
-    # account. This is intentional — users routinely clear cookies, swap
-    # devices, or onboard a fresh client; rejecting nickname reuse would
-    # permanently lock them out with no recovery path. Squatting protection
-    # is the job of `_deleted_` prefix reservation + the future password/SSO
-    # layer, not /identify.
+    # account. This is intentional for NORMAL users — they routinely clear
+    # cookies, swap devices, or onboard a fresh client; rejecting nickname
+    # reuse would permanently lock them out with no recovery path.
     nickname = _validate_nickname(payload.nickname)
     user, created = get_or_create_user(db, nickname)
+    # Admin-claim gate: nickname reuse on an ADMIN account is a privilege
+    # escalation (delete users, grant/revoke admin, reindex, read tombstones).
+    # So an existing admin account can only be (re)claimed by a caller who is
+    # ALREADY that admin — proven by their cookie or durable client token — or
+    # who presents the configured admin-claim secret. Non-admin reuse unchanged.
+    if bool(getattr(user, "is_admin", False)) and (current is None or current.id != user.id):
+        secret = settings.admin_claim_secret
+        provided = payload.admin_secret or ""
+        if not secret or not secrets.compare_digest(provided, secret):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="该昵称是管理员账号，需要管理员口令才能在新设备登录",
+            )
     db.commit()
     issue_cookie(response, user)
     return IdentifyOut(

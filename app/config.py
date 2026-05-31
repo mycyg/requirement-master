@@ -11,6 +11,13 @@ class Settings(BaseSettings):
     app_env: str = "development"
     cookie_secret: str = "dev-change-me"
     cookie_secure: bool = False
+    # Admin accounts can't be claimed by merely typing the nickname (the LAN
+    # nickname-identity model otherwise lets anyone become admin). A fresh
+    # device claiming an admin nickname must present this secret; an already-
+    # onboarded admin device passes via its durable client token. Empty ⇒ admin
+    # claims from new devices are refused outright (the operator must set this
+    # to onboard an admin on a new device).
+    admin_claim_secret: str = ""
 
     llm_base_url: str = "https://api.deepseek.com/anthropic"
     llm_model: str = "deepseek-v4-pro"

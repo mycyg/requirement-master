@@ -54,7 +54,7 @@ function setActiveMeetingUpload(projectId: string, opId: string | null, complete
 
 function subscribeActiveMeetingUploads(listener: MeetingUploadListener) {
   activeMeetingUploadListeners.add(listener);
-  return () => activeMeetingUploadListeners.delete(listener);
+  return () => { activeMeetingUploadListeners.delete(listener); };
 }
 
 export function ProjectMeetings() {

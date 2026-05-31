@@ -378,12 +378,26 @@ def _download_entry(
     return None
 
 
+# Cache installer hashes by (path, mtime_ns, size) so the public unauthenticated
+# /api/downloads/manifest doesn't re-hash a 100MB+ installer on every request and
+# pin a threadpool worker (single-uvicorn-worker model). A redeploy changes mtime/
+# size → fresh hash. Only ~2 installer files ever exist, so the dict stays tiny.
+_sha256_cache: dict[tuple[str, int, int], str] = {}
+
+
 def _file_sha256(target: Path) -> str:
+    st = target.stat()
+    key = (str(target), st.st_mtime_ns, st.st_size)
+    cached = _sha256_cache.get(key)
+    if cached is not None:
+        return cached
     digest = hashlib.sha256()
     with target.open("rb") as f:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             digest.update(chunk)
-    return digest.hexdigest()
+    result = digest.hexdigest()
+    _sha256_cache[key] = result
+    return result
 
 
 def _download_source_key(target: Path) -> str:

@@ -5,7 +5,7 @@ import { clientFetch } from "@/lib/tauri";
 const DEFAULT_ASR_TIMEOUT_MS = 60_000;
 
 function asrTimeoutMs(): number {
-  const value = typeof window === "undefined" ? undefined : Number((window as any).__YQGL_ASR_TIMEOUT_MS__);
+  const value = typeof window === "undefined" ? NaN : Number((window as any).__YQGL_ASR_TIMEOUT_MS__);
   return Number.isFinite(value) && value > 0 ? Math.floor(value) : DEFAULT_ASR_TIMEOUT_MS;
 }
 

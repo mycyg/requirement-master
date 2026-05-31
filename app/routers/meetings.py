@@ -397,7 +397,7 @@ async def _process_meeting(meeting_id: str, job_id: str) -> None:
 
 
 async def _transcribe_or_decode(meeting: MeetingRecord) -> str:
-    """Send the meeting audio to ASR. Streams from disk so a 1 GB recording
+    """Send the meeting audio to ASR. Streams from disk so a 250 MB recording
     doesn't get fully buffered into RAM (which would OOM the worker)."""
     path = Path(meeting.audio_path)
     if _is_text_meeting(meeting.audio_filename or path.name, meeting.audio_mime):

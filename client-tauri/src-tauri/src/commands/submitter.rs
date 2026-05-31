@@ -368,6 +368,14 @@ pub async fn list_drive_root(
         .await?)
 }
 
+// SECURITY (defense-in-depth): `file_path` comes from the renderer (sourced
+// from the @tauri-apps/plugin-dialog picker). It is intentionally NOT
+// sync_root-contained — attachments/drive items are arbitrary files the user
+// picks from anywhere. The theoretical "forge an arbitrary path via webview
+// XSS" vector is closed at the root: tauri.conf.json sets `script-src 'self'`
+// and the webview uses zero dangerouslySetInnerHTML, so no injected script can
+// run to call this with a forged path. A Rust-owned picker would be marginally
+// stronger but is unnecessary while that CSP holds.
 #[tauri::command]
 pub async fn upload_drive_item(
     app: AppHandle,
@@ -471,6 +479,10 @@ pub async fn list_attachments(
         .await?)
 }
 
+// SECURITY: see upload_drive_item — `file_path` is picker-sourced and the
+// webview CSP (`script-src 'self'`, no dangerouslySetInnerHTML) closes the
+// forged-path-via-XSS vector. Defense-in-depth; intentionally not
+// sync_root-contained because attachments are arbitrary user files.
 #[tauri::command]
 pub async fn upload_attachment(
     app: AppHandle,

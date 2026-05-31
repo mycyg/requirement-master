@@ -76,7 +76,7 @@ export function App() {
   }
 
   if (!me) {
-    return <NicknameDialog onSubmit={async (n) => { await identify(n); }} />;
+    return <NicknameDialog onSubmit={async (n, s) => { await identify(n, s); }} />;
   }
 
   const slides = defaultWelcomeSlides("web", {

@@ -69,6 +69,21 @@ pub fn set_config(state: State<'_, ConfigState>, patch: serde_json::Value) -> Re
                 _ => return Err(Error::Config("端口必须是 1-65535 的整数".into())),
             }
         }
+        if let Some(v) = obj.get("server_scheme").and_then(|v| v.as_str()) {
+            let scheme = v.trim().to_ascii_lowercase();
+            if scheme != "http" && scheme != "https" {
+                return Err(Error::Config("服务端协议只能是 http 或 https".into()));
+            }
+        }
+        if let Some(v) = obj.get("server_url").and_then(|v| v.as_str()) {
+            let raw = v.trim();
+            if !raw.is_empty() {
+                match reqwest::Url::parse(raw) {
+                    Ok(u) if matches!(u.scheme(), "http" | "https") && u.host().is_some() => {}
+                    _ => return Err(Error::Config("服务端地址必须是合法的 http(s) URL".into())),
+                }
+            }
+        }
         if let Some(v) = obj.get("availability_status").and_then(|v| v.as_str()) {
             validate_availability_status(v)?;
         }

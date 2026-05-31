@@ -39,11 +39,11 @@ async function json<T>(input: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  identify: (nickname: string) =>
+  identify: (nickname: string, adminSecret?: string | null) =>
     json<Identity>("/api/auth/identify", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ nickname }),
+      body: JSON.stringify(adminSecret ? { nickname, admin_secret: adminSecret } : { nickname }),
     }),
   me: () => json<Identity | null>("/api/auth/me"),
   listUsers: (search = "") => {

@@ -174,6 +174,8 @@ def backup_remote_data(client) -> None:
             "tar -C \"$tmp\" -czf /srv/yqgl/backups/data-$ts.tgz data; "
             "rm -rf \"$tmp\"; "
             "ls -lh /srv/yqgl/backups/data-$ts.tgz; "
+            # Keep the 10 newest backups so repeated deploys can't fill the disk.
+            "ls -1t /srv/yqgl/backups/data-*.tgz 2>/dev/null | tail -n +11 | xargs -r rm -f; "
             "else echo '/srv/yqgl/data does not exist yet; backup skipped'; fi"
         ),
         timeout=900,

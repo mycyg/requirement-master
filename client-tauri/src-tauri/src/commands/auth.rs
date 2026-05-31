@@ -16,12 +16,24 @@ pub struct Identity {
 }
 
 #[tauri::command]
-pub async fn identify(state: State<'_, ConfigState>, nickname: String) -> Result<Identity> {
+pub async fn identify(
+    state: State<'_, ConfigState>,
+    nickname: String,
+    admin_secret: Option<String>,
+) -> Result<Identity> {
     let client = http::client(&state);
     let url = http::url(&state, "/api/auth/identify");
-    let id: Identity = client
-        .post(&url)
-        .json(&serde_json::json!({ "nickname": nickname }))
+    let mut body = serde_json::json!({ "nickname": nickname });
+    if let Some(secret) = admin_secret {
+        if !secret.is_empty() {
+            body["admin_secret"] = serde_json::Value::String(secret);
+        }
+    }
+    // with_auth attaches the durable client token (if onboarded), so an
+    // already-registered admin device re-identifies without the admin secret;
+    // a fresh device claiming an admin nickname still needs it (backend gate).
+    let id: Identity = http::with_auth(client.post(&url), &state)
+        .json(&body)
         .send()
         .await?
         .error_for_status()?

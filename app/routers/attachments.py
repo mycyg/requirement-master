@@ -370,4 +370,14 @@ def download_attachment(att_id: str, db: Session = Depends(get_db), user: User =
     p = Path(a.storage_path)
     if not p.exists():
         raise HTTPException(status_code=410, detail="file missing on disk")
-    return FileResponse(p, filename=a.filename, media_type=a.mime or "application/octet-stream")
+    # Mirror the project-drive download hardening: explicit attachment
+    # disposition + nosniff so an uploader-supplied text/html or image/svg+xml
+    # MIME can't be sniffed/rendered inline and run its <script> in the API
+    # origin with the viewer's auth cookie.
+    return FileResponse(
+        p,
+        filename=a.filename,
+        media_type=a.mime or "application/octet-stream",
+        content_disposition_type="attachment",
+        headers={"X-Content-Type-Options": "nosniff"},
+    )

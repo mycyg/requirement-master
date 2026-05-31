@@ -51,11 +51,21 @@ export function FileUpload({
 
   return (
     <div
-      className="paper-panel cursor-pointer border-2 border-dashed border-stone-300 p-6 text-center transition hover:border-stone-500 hover:bg-[var(--surface)]"
+      role="button"
+      tabIndex={0}
+      aria-label="上传文件：点击或拖放，按回车选择文件"
+      className="paper-panel cursor-pointer border-2 border-dashed border-stone-300 p-6 text-center transition hover:border-stone-500 hover:bg-[var(--surface)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-stone-500"
       onClick={(e) => {
         if (busyRef.current) return;
         if ((e.target as HTMLElement).closest("button")) return;
         inputRef.current?.click();
+      }}
+      onKeyDown={(e) => {
+        if (busyRef.current) return;
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          inputRef.current?.click();
+        }
       }}
       onDragOver={(e) => e.preventDefault()}
       onDrop={(e) => {

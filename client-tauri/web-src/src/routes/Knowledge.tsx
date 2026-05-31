@@ -24,12 +24,12 @@ const DEFAULT_ASK_POLL_LIMIT = 120;
 const DEFAULT_ASK_POLL_INTERVAL_MS = 1000;
 
 function askPollLimit(): number {
-  const value = typeof window === "undefined" ? undefined : Number((window as any).__YQGL_KNOWLEDGE_POLL_LIMIT__);
+  const value = typeof window === "undefined" ? NaN : Number((window as any).__YQGL_KNOWLEDGE_POLL_LIMIT__);
   return Number.isFinite(value) && value > 0 ? Math.floor(value) : DEFAULT_ASK_POLL_LIMIT;
 }
 
 function askPollIntervalMs(): number {
-  const value = typeof window === "undefined" ? undefined : Number((window as any).__YQGL_KNOWLEDGE_POLL_INTERVAL_MS__);
+  const value = typeof window === "undefined" ? NaN : Number((window as any).__YQGL_KNOWLEDGE_POLL_INTERVAL_MS__);
   return Number.isFinite(value) && value >= 0 ? value : DEFAULT_ASK_POLL_INTERVAL_MS;
 }
 

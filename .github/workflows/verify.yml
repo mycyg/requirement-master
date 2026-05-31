@@ -1,0 +1,70 @@
+name: Verify
+
+# Quality gates that run on every PR and on main. The client webview is built
+# with `vite build` (esbuild, which strips types WITHOUT type-checking), so
+# without an explicit `tsc` step here a type error in client-tauri/web-src
+# builds green and ships — exactly how a missing import once crashed the drive
+# page. These jobs make that impossible to merge.
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  web:
+    name: TS typecheck + web build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - name: Client webview typecheck (the gate that was missing)
+        run: cd client-tauri && npx tsc -p web-src/tsconfig.json --noEmit
+      - name: Build shared + web (web build runs tsc -b)
+        run: npm run build
+
+  backend:
+    name: Backend smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install backend deps (mirror app/pyproject.toml)
+        run: >
+          pip install
+          "fastapi>=0.115" "uvicorn[standard]>=0.32" "sqlalchemy>=2.0"
+          "alembic>=1.13" "pydantic>=2.9" "pydantic-settings>=2.5"
+          "python-multipart>=0.0.12" "itsdangerous>=2.2" "httpx>=0.27"
+          "anthropic>=0.39" "markitdown[all]>=0.0.1a3" "pillow>=11"
+      - name: Workflow smoke (FastAPI TestClient, offline, empty LLM key)
+        run: python scripts/smoke_workflow.py
+
+  rust:
+    name: Rust cargo check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Tauri v2 system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev \
+            libayatana-appindicator3-dev librsvg2-dev \
+            build-essential curl wget file libxdo-dev libssl-dev patchelf
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client-tauri/src-tauri
+      - name: cargo check
+        run: cargo check --manifest-path client-tauri/src-tauri/Cargo.toml

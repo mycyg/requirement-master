@@ -12,7 +12,7 @@ let playGeneration = 0;
 const DEFAULT_TTS_TIMEOUT_MS = 60_000;
 
 function ttsTimeoutMs(): number {
-  const value = typeof window === "undefined" ? undefined : Number((window as any).__YQGL_TTS_TIMEOUT_MS__);
+  const value = typeof window === "undefined" ? NaN : Number((window as any).__YQGL_TTS_TIMEOUT_MS__);
   return Number.isFinite(value) && value > 0 ? Math.floor(value) : DEFAULT_TTS_TIMEOUT_MS;
 }
 

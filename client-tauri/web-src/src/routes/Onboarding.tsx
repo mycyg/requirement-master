@@ -35,6 +35,7 @@ export function Onboarding({ onComplete }: OnboardingProps) {
   const [serverOk, setServerOk] = useState<boolean | null>(null);
   const [testedEndpoint, setTestedEndpoint] = useState<string | null>(null);
   const [nickname, setNickname] = useState("");
+  const [adminSecret, setAdminSecret] = useState("");
   const [syncRoot, setSyncRoot] = useState("D:\\工作需求");
   const [driveMode, setDriveMode] = useState<"off" | "download">("download");
   const [busy, setBusy] = useState(false);
@@ -125,7 +126,7 @@ export function Onboarding({ onComplete }: OnboardingProps) {
     busyRef.current = true;
     setBusy(true);
     try {
-      const id = await invoke<{ id: string; nickname: string }>("identify", { nickname: nickname.trim() });
+      const id = await invoke<{ id: string; nickname: string }>("identify", { nickname: nickname.trim(), adminSecret: adminSecret.trim() || null });
       await invoke("set_config", { patch: { nickname: id.nickname, cookie_token: "session" } });
       await invoke("register_device", { deviceName: window.navigator.platform });
       // register_device writes a fresh client_token via Rust set_config;
@@ -234,6 +235,13 @@ export function Onboarding({ onComplete }: OnboardingProps) {
             <div className="space-y-3">
               <div className="flex items-center gap-2 text-ink"><UserRound className="h-4 w-4" /> 我是谁</div>
               <Input placeholder="昵称（用作团队识别）" value={nickname} disabled={busy} onChange={(e) => setNickname(e.target.value)} />
+              <Input
+                type="password"
+                placeholder="管理员口令（仅管理员账号在新设备登录时需要，可留空）"
+                value={adminSecret}
+                disabled={busy}
+                onChange={(e) => setAdminSecret(e.target.value)}
+              />
               <div className="text-caption text-ink-faint">
                 第一次使用会创建账号；如果昵称已被占用，请用已有设备登录或联系管理员处理。
               </div>
