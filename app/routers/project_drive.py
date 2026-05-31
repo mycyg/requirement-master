@@ -1322,13 +1322,16 @@ def paste_drive_items(
         # private drafts leak via a second-hand copy.
         for item in items:
             _require_manage_item(db, item, user)
-        # Track every blob/sidecar copied so a commit rollback (SQLite busy /
-        # disk-full at WAL checkpoint) doesn't strand them on disk with no row —
-        # same orphan family as the upload finalizers.
+        # Track every blob/sidecar copied so ANY failure before the rows commit
+        # unlinks the partial copies instead of stranding them on the permanent
+        # store (no GC). The guard MUST wrap the copy itself, not just the
+        # commit: _copy_item raises the descendant/depth cap mid-recursion AFTER
+        # already copying some files, and a commit can roll back (SQLite busy /
+        # disk-full) — both land here.
         written: list[str] = []
-        copied = [_copy_item(db, item, payload.target_parent_id, user, _written=written) for item in items]
-        op = _record_op(db, project_id, user, "paste_copy", {"item_ids": [i.id for i in copied]})
         try:
+            copied = [_copy_item(db, item, payload.target_parent_id, user, _written=written) for item in items]
+            op = _record_op(db, project_id, user, "paste_copy", {"item_ids": [i.id for i in copied]})
             db.commit()
         except BaseException:
             for p in written:
@@ -1377,9 +1380,9 @@ def copy_one_drive_item(
     _require_manage_item(db, item, user)
     _require_folder(db, item.project_id, target_parent_id)
     written: list[str] = []
-    copied = _copy_item(db, item, target_parent_id, user, _written=written)
-    op = _record_op(db, item.project_id, user, "paste_copy", {"item_ids": [copied.id]})
     try:
+        copied = _copy_item(db, item, target_parent_id, user, _written=written)
+        op = _record_op(db, item.project_id, user, "paste_copy", {"item_ids": [copied.id]})
         db.commit()
     except BaseException:
         for p in written:

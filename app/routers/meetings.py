@@ -316,14 +316,14 @@ def finalize_meeting_upload(
         # a half-written orphan; re-raise the original after cleanup.
         out_path.unlink(missing_ok=True)
         raise
-    meeting.audio_path = str(out_path)
-    update_job(db, job, status="running", progress_percent=10, message="准备转写会议录音", result_ref=meeting.id)
     try:
+        meeting.audio_path = str(out_path)
+        update_job(db, job, status="running", progress_percent=10, message="准备转写会议录音", result_ref=meeting.id)
         db.commit()
     except BaseException:
-        # Same as the merge guard above but for the commit step: a rollback
-        # (SQLite busy / disk-full at checkpoint) drops the meeting/job rows
-        # while out_path stays on disk with no GC — clean it up before re-raising.
+        # Cover the whole post-merge window (update_job + commit): any failure or
+        # rollback (SQLite busy / disk-full at checkpoint) drops the meeting/job
+        # rows while out_path stays on disk with no GC — clean it up first.
         out_path.unlink(missing_ok=True)
         raise
     db.refresh(meeting)

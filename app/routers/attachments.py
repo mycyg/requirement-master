@@ -245,20 +245,19 @@ def finalize_upload(
         sha256=sha,
     )
 
-    full = ""
-    if is_parseable(safe_filename, att.mime):
-        preview, full = _parse_if_small(safe_filename, att.mime, final_path, total)
-        att.parsed_text = preview or None
-
-    db.add(att)
-    db.flush()
-
-    # write_text (disk-full) or commit (SQLite busy / disk-full at WAL checkpoint,
-    # which rolls the row back) can orphan final_path + the full-text sidecar with
-    # no DB row and no GC — unlink before re-raising. Same orphan family as the
-    # drive/meetings finalizers.
+    # Cover the ENTIRE post-merge window: parse (can raise on a malformed file),
+    # flush, write_text (disk-full), and commit (SQLite busy / disk-full at WAL
+    # checkpoint → row rollback). Any failure here orphans final_path + the
+    # full-text sidecar with no DB row and no GC — unlink before re-raising. Same
+    # orphan family as the drive/meetings finalizers.
     full_text_written: Path | None = None
     try:
+        full = ""
+        if is_parseable(safe_filename, att.mime):
+            preview, full = _parse_if_small(safe_filename, att.mime, final_path, total)
+            att.parsed_text = preview or None
+        db.add(att)
+        db.flush()
         if full:
             full_path = _full_text_path(req_id, att.id)
             full_path.write_text(full, encoding="utf-8")
@@ -328,18 +327,16 @@ async def upload_simple(
         sha256=h.hexdigest(),
     )
 
-    full = ""
-    if is_parseable(safe_filename, att.mime):
-        preview, full = _parse_if_small(safe_filename, att.mime, final_path, total)
-        att.parsed_text = preview or None
-
-    db.add(att)
-    db.flush()
-
-    # Same orphan-family guard as finalize_upload (write_text / commit failure
-    # must not strand final_path + the full-text sidecar).
+    # Same full-window orphan guard as finalize_upload (parse / flush / write_text
+    # / commit failure must not strand final_path + the full-text sidecar).
     full_text_written: Path | None = None
     try:
+        full = ""
+        if is_parseable(safe_filename, att.mime):
+            preview, full = _parse_if_small(safe_filename, att.mime, final_path, total)
+            att.parsed_text = preview or None
+        db.add(att)
+        db.flush()
         if full:
             full_path = _full_text_path(r.id, att.id)
             full_path.write_text(full, encoding="utf-8")
