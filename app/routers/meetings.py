@@ -318,7 +318,14 @@ def finalize_meeting_upload(
         raise
     meeting.audio_path = str(out_path)
     update_job(db, job, status="running", progress_percent=10, message="准备转写会议录音", result_ref=meeting.id)
-    db.commit()
+    try:
+        db.commit()
+    except BaseException:
+        # Same as the merge guard above but for the commit step: a rollback
+        # (SQLite busy / disk-full at checkpoint) drops the meeting/job rows
+        # while out_path stays on disk with no GC — clean it up before re-raising.
+        out_path.unlink(missing_ok=True)
+        raise
     db.refresh(meeting)
     shutil.rmtree(pdir, ignore_errors=True)
     background_tasks.add_task(_process_meeting_background, meeting.id, job.id)

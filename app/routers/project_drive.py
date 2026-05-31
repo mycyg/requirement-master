@@ -1053,7 +1053,18 @@ def finalize_drive_upload(
         })
     else:
         _record_op(db, project_id, user, op_type, {"item_ids": [item.id]})
-    db.commit()
+    # Capture blob paths before commit: if the commit rolls back (SQLite busy /
+    # disk-full at WAL checkpoint), the version/item rows vanish but the files
+    # we just wrote would orphan with no GC — mirror the merge-failure cleanup
+    # above and remove them before re-raising.
+    full_text_written = Path(version.parsed_text_path) if version.parsed_text_path else None
+    try:
+        db.commit()
+    except BaseException:
+        final_path.unlink(missing_ok=True)
+        if full_text_written is not None:
+            full_text_written.unlink(missing_ok=True)
+        raise
     db.refresh(item)
     shutil.rmtree(pdir, ignore_errors=True)
     _publish_drive_changed(project_id, [item.id])
