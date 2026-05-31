@@ -624,6 +624,7 @@ def _copy_item(
     *,
     _depth: int = 0,
     _counter: list[int] | None = None,
+    _written: list[str] | None = None,
 ) -> ProjectDriveItem:
     """Recursively copy a drive item. Caps depth + descendant count to
     prevent a user from triggering an O(N) blocking sync I/O storm on
@@ -670,15 +671,19 @@ def _copy_item(
             dest = _drive_file_path(copied.project_id, copied.id, version.id, copied.name)
             if src.exists():
                 shutil.copy2(src, dest)
+                if _written is not None:
+                    _written.append(str(dest))
             version.storage_path = str(dest)
             if source_version.parsed_text_path and Path(source_version.parsed_text_path).exists():
                 text_dest = _full_text_path(copied.project_id, copied.id, version.id)
                 shutil.copy2(source_version.parsed_text_path, text_dest)
+                if _written is not None:
+                    _written.append(str(text_dest))
                 version.parsed_text_path = str(text_dest)
             copied.current_version_id = version.id
     else:
         for child in _children(db, source.id):
-            _copy_item(db, child, copied.id, actor, _depth=_depth + 1, _counter=_counter)
+            _copy_item(db, child, copied.id, actor, _depth=_depth + 1, _counter=_counter, _written=_written)
     return copied
 
 
@@ -1317,9 +1322,18 @@ def paste_drive_items(
         # private drafts leak via a second-hand copy.
         for item in items:
             _require_manage_item(db, item, user)
-        copied = [_copy_item(db, item, payload.target_parent_id, user) for item in items]
+        # Track every blob/sidecar copied so a commit rollback (SQLite busy /
+        # disk-full at WAL checkpoint) doesn't strand them on disk with no row —
+        # same orphan family as the upload finalizers.
+        written: list[str] = []
+        copied = [_copy_item(db, item, payload.target_parent_id, user, _written=written) for item in items]
         op = _record_op(db, project_id, user, "paste_copy", {"item_ids": [i.id for i in copied]})
-        db.commit()
+        try:
+            db.commit()
+        except BaseException:
+            for p in written:
+                Path(p).unlink(missing_ok=True)
+            raise
         _publish_drive_changed(project_id, [i.id for i in copied])
         schedule_project_reindex(background, project_id)
         return DriveOperationOut(operation_id=op.id, items=[_item_out(db, i) for i in copied])
@@ -1362,9 +1376,15 @@ def copy_one_drive_item(
     item = _require_item(db, item_id)
     _require_manage_item(db, item, user)
     _require_folder(db, item.project_id, target_parent_id)
-    copied = _copy_item(db, item, target_parent_id, user)
+    written: list[str] = []
+    copied = _copy_item(db, item, target_parent_id, user, _written=written)
     op = _record_op(db, item.project_id, user, "paste_copy", {"item_ids": [copied.id]})
-    db.commit()
+    try:
+        db.commit()
+    except BaseException:
+        for p in written:
+            Path(p).unlink(missing_ok=True)
+        raise
     _publish_drive_changed(item.project_id, [copied.id])
     schedule_project_reindex(background, item.project_id)
     return DriveOperationOut(operation_id=op.id, items=[_item_out(db, copied)])
