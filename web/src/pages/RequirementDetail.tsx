@@ -53,13 +53,16 @@ const ALL_DETAIL_TABS: TabEntry[] = [
 ];
 
 /** Tabs visible to the current runtime (web vs desktop client). */
-function visibleDetailTabs(): TabEntry[] {
-  const desktop = isDesktopRuntime();
+function visibleDetailTabs(desktop: boolean): TabEntry[] {
   return ALL_DETAIL_TABS.filter((t) => desktop || !t.desktopOnly);
 }
 
-const DETAIL_TABS = visibleDetailTabs();
 const ASSIGNEE_MANAGE_STATUSES = new Set(["ready", "claimed", "doing", "revision_requested"]);
+
+function normalizeDetailTab(value: string | null, desktop: boolean): Tab {
+  const tabs = visibleDetailTabs(desktop);
+  return tabs.some((item) => item.key === value) ? value as Tab : "overview";
+}
 
 function formatServerDate(value?: string | null): string {
   const date = parseServerDate(value);
@@ -69,7 +72,9 @@ function formatServerDate(value?: string | null): string {
 export function RequirementDetail() {
   const { id } = useParams<{ id: string }>();
   const nav = useNavigate();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const desktopRuntime = isDesktopRuntime();
+  const detailTabs = visibleDetailTabs(desktopRuntime);
   const [req, setReq] = useState<Requirement | null>(null);
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
@@ -77,15 +82,17 @@ export function RequirementDetail() {
   const [taskPlans, setTaskPlans] = useState<TaskPlan[]>([]);
   const [acceptanceItems, setAcceptanceItems] = useState<RequirementAcceptanceItem[]>([]);
   const [me, setMe] = useState<Identity | null>(null);
-  const [tab, setTab] = useState<Tab>((searchParams.get("tab") as Tab) || "overview");
+  const [tab, setTab] = useState<Tab>(() => normalizeDetailTab(searchParams.get("tab"), desktopRuntime));
   const [actionBusy, setActionBusy] = useState(false);
   const [actionErr, setActionErr] = useState<string | null>(null);
   const [manageOpen, setManageOpen] = useState(false);
   const [manageLeadUserId, setManageLeadUserId] = useState<string | null>(null);
   const [manageCollaboratorUserIds, setManageCollaboratorUserIds] = useState<string[]>([]);
   const { events, latestStatus } = useReqStream(id);
-  const currentStatus = latestStatus || req?.status;
-  const desktopRuntime = isDesktopRuntime();
+  const currentStatus = req && req.id === id ? latestStatus || req.status : undefined;
+  const currentIdRef = useRef(id);
+  const actionSeqRef = useRef(0);
+  const actionBusyRef = useRef(false);
 
   // Token-based cancel guard: when the user navigates /r/A → /r/B mid-fetch,
   // A's in-flight Promise.all could resolve AFTER B's setReq landed and
@@ -93,20 +100,20 @@ export function RequirementDetail() {
   // A's data while req still shows B. Each refresh bumps the token; only
   // the latest token's writes are accepted.
   const refreshTokenRef = useRef(0);
-  const refresh = async () => {
-    if (!id) return;
+  const refresh = async (targetId = id) => {
+    if (!targetId || currentIdRef.current !== targetId) return;
     const myToken = ++refreshTokenRef.current;
-    const isCurrent = () => refreshTokenRef.current === myToken;
+    const isCurrent = () => refreshTokenRef.current === myToken && currentIdRef.current === targetId;
     try {
-      const r = await api.getRequirement(id);
+      const r = await api.getRequirement(targetId);
       if (!isCurrent()) return;
       setReq(r);
       setLoadErr(null);
       const [nextAttachments, nextWorkspaces, nextPlans, nextAcceptance] = await Promise.all([
-        api.listAttachments(id),
-        api.listRequirementWorkspaces(id).catch(() => []),
-        api.listTaskPlans(id).catch(() => []),
-        api.listAcceptanceItems(id).catch(() => []),
+        api.listAttachments(targetId),
+        desktopRuntime ? api.listRequirementWorkspaces(targetId).catch(() => []) : Promise.resolve([]),
+        api.listTaskPlans(targetId).catch(() => []),
+        api.listAcceptanceItems(targetId).catch(() => []),
       ]);
       if (!isCurrent()) return;
       setAttachments(nextAttachments);
@@ -121,14 +128,40 @@ export function RequirementDetail() {
     }
   };
 
-  useEffect(() => { refresh(); /* eslint-disable-next-line */ }, [id]);
+  useEffect(() => {
+    currentIdRef.current = id;
+    refreshTokenRef.current++;
+    actionSeqRef.current++;
+    actionBusyRef.current = false;
+    setReq(null);
+    setLoadErr(null);
+    setAttachments([]);
+    setWorkspaces([]);
+    setTaskPlans([]);
+    setAcceptanceItems([]);
+    setActionBusy(false);
+    setActionErr(null);
+    setManageOpen(false);
+    setManageLeadUserId(null);
+    setManageCollaboratorUserIds([]);
+    refresh(id);
+    /* eslint-disable-next-line */
+  }, [id]);
   useEffect(() => {
     api.me().then(setMe).catch(() => setMe(null));
   }, []);
   useEffect(() => {
-    const nextTab = searchParams.get("tab") as Tab | null;
-    if (nextTab && DETAIL_TABS.some((item) => item.key === nextTab)) setTab(nextTab);
-  }, [searchParams]);
+    const rawTab = searchParams.get("tab");
+    const nextTab = normalizeDetailTab(rawTab, desktopRuntime);
+    setTab(nextTab);
+    if (rawTab && rawTab !== nextTab) {
+      setSearchParams((prev) => {
+        const p = new URLSearchParams(prev);
+        p.delete("tab");
+        return p;
+      }, { replace: true });
+    }
+  }, [searchParams, setSearchParams, desktopRuntime]);
   // Reload from server when SSE says status changed
   useEffect(() => { if (latestStatus) refresh(); }, [latestStatus]);
   useEffect(() => {
@@ -143,13 +176,13 @@ export function RequirementDetail() {
         <div className="paper-surface mt-6 p-5 text-sm text-red-700">
           加载需求失败：{loadErr}
           <div className="mt-3">
-            <button className="button-secondary" onClick={refresh}>重试</button>
+            <button className="button-secondary" onClick={() => refresh()}>重试</button>
           </div>
         </div>
       </main>
     );
   }
-  if (!id || !req || !currentStatus) return <main className="narrow-container text-stone-500">加载中…</main>;
+  if (!id || !req || req.id !== id || !currentStatus) return <main className="narrow-container text-stone-500">加载中…</main>;
 
   // If still clarifying, redirect to clarify page
   if (currentStatus === "draft" || currentStatus === "clarifying" || currentStatus === "summary_ready") {
@@ -196,45 +229,81 @@ export function RequirementDetail() {
   };
 
   const claim = async () => {
+    if (actionBusyRef.current) return;
+    actionBusyRef.current = true;
+    const targetId = req.id;
+    const seq = ++actionSeqRef.current;
+    const isCurrentAction = () => actionSeqRef.current === seq && currentIdRef.current === targetId;
     setActionBusy(true);
     setActionErr(null);
     try {
-      await api.claimRequirement(req.id);
-      await refresh();
+      await api.claimRequirement(targetId);
+      if (isCurrentAction()) await refresh(targetId);
     } catch (e: any) {
-      setActionErr(String(e));
+      if (isCurrentAction()) setActionErr(String(e));
     } finally {
-      setActionBusy(false);
+      if (isCurrentAction()) {
+        actionBusyRef.current = false;
+        setActionBusy(false);
+      }
     }
   };
   const startDoing = async () => {
+    if (actionBusyRef.current) return;
+    actionBusyRef.current = true;
+    const targetId = req.id;
+    const seq = ++actionSeqRef.current;
+    const isCurrentAction = () => actionSeqRef.current === seq && currentIdRef.current === targetId;
     setActionBusy(true);
     setActionErr(null);
     try {
-      await api.patchStatus(req.id, "doing");
-      await refresh();
+      await api.patchStatus(targetId, "doing");
+      if (isCurrentAction()) await refresh(targetId);
     } catch (e: any) {
-      setActionErr(String(e));
+      if (isCurrentAction()) setActionErr(String(e));
     } finally {
-      setActionBusy(false);
+      if (isCurrentAction()) {
+        actionBusyRef.current = false;
+        setActionBusy(false);
+      }
     }
   };
 
   const saveAssignees = async () => {
+    if (actionBusyRef.current) return;
+    actionBusyRef.current = true;
+    const targetId = req.id;
+    const seq = ++actionSeqRef.current;
+    const isCurrentAction = () => actionSeqRef.current === seq && currentIdRef.current === targetId;
     setActionBusy(true);
     setActionErr(null);
     try {
-      await api.updateAssignees(req.id, {
+      await api.updateAssignees(targetId, {
         lead_user_id: manageLeadUserId,
         collaborator_user_ids: manageCollaboratorUserIds,
       });
+      if (!isCurrentAction()) return;
       setManageOpen(false);
-      await refresh();
+      await refresh(targetId);
     } catch (e: any) {
-      setActionErr(String(e));
+      if (isCurrentAction()) setActionErr(String(e));
     } finally {
-      setActionBusy(false);
+      if (isCurrentAction()) {
+        actionBusyRef.current = false;
+        setActionBusy(false);
+      }
     }
+  };
+
+  const selectTab = (next: Tab) => {
+    const normalized = normalizeDetailTab(next, desktopRuntime);
+    setTab(normalized);
+    setSearchParams((prev) => {
+      const p = new URLSearchParams(prev);
+      if (normalized === "overview") p.delete("tab");
+      else p.set("tab", normalized);
+      return p;
+    }, { replace: true });
   };
 
   return (
@@ -273,8 +342,8 @@ export function RequirementDetail() {
               </span>
               <span>{aggregateProgress}%{blockedCount ? ` · ${blockedCount} 个阻塞` : ""}</span>
             </div>
-            <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-stone-200">
-              <div className="h-full rounded-full bg-stone-950 transition-all" style={{ width: `${aggregateProgress}%` }} />
+            <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-[var(--surface-sunken)]">
+              <div className="h-full rounded-full bg-[var(--ink)] transition-all" style={{ width: `${aggregateProgress}%` }} />
             </div>
           </div>
           <div className="mt-3 flex flex-wrap gap-2">
@@ -379,13 +448,13 @@ export function RequirementDetail() {
 
       {/* tabs */}
       <nav className="scrollbar-thin-warm mt-8 flex gap-1 overflow-x-auto border-b border-stone-200 text-sm">
-        {DETAIL_TABS.map(({ key, label, Icon }) => (
+        {detailTabs.map(({ key, label, Icon }) => (
           <button
             key={key}
             className={`tab-button -mb-px shrink-0 ${
               tab === key ? "border-stone-950 text-stone-950" : "border-transparent text-stone-500 hover:text-stone-900"
             }`}
-            onClick={() => setTab(key)}
+            onClick={() => selectTab(key)}
           >
             <Icon className="h-4 w-4" aria-hidden="true" />
             {key === "attachments" ? `${label} (${attachments.length})` : label}
@@ -441,7 +510,7 @@ export function RequirementDetail() {
             </div>
           </div>
         )}
-        {tab === "workspace" && <WorkspaceBoard req={req} me={me} workspaces={workspaces} isDesktop={desktopRuntime} onChange={refresh} />}
+        {tab === "workspace" && desktopRuntime && <WorkspaceBoard req={req} me={me} workspaces={workspaces} isDesktop={desktopRuntime} onChange={refresh} />}
         {tab === "decomposition" && <DecompositionPanel req={req} me={me} plans={taskPlans} isDesktop={desktopRuntime} onChange={refresh} />}
         {tab === "chat" && <ChatHistory reqId={id} />}
         {tab === "attachments" && (
@@ -450,13 +519,13 @@ export function RequirementDetail() {
             {attachments.map((a) => (
               <li key={a.id} className="flex flex-col gap-2 px-4 py-3 text-sm sm:flex-row sm:items-center sm:justify-between">
                 <span className="min-w-0 break-all">{a.filename} <span className="ml-2 text-xs text-stone-400">{(a.size_bytes / 1024).toFixed(1)} KB</span></span>
-                <a className="link-subtle text-xs text-[#405f78]" href={`/api/files/${a.id}`} download>下载</a>
+                <a className="link-subtle text-xs" href={`/api/files/${a.id}`} download>下载</a>
               </li>
             ))}
           </ul>
         )}
-        {tab === "deliveries" && <DeliverablesTab req={req} canReview={me?.nickname === req.submitter_nickname} onChange={refresh} />}
-        {tab === "comments" && <CommentsPanel reqId={id} />}
+        {tab === "deliveries" && <DeliverablesTab key={id} req={req} canReview={me?.nickname === req.submitter_nickname} onChange={refresh} />}
+        {tab === "comments" && <CommentsPanel key={id} reqId={id} />}
         {tab === "activity" && <ActivityTimeline reqId={id} />}
       </section>
     </main>
@@ -523,47 +592,70 @@ function DecompositionPanel({
 }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const busyRef = useRef<string | null>(null);
   const assignedIds = new Set(req.assignees.map((item) => item.user_id));
   const canDispatch = me?.nickname === req.submitter_nickname;
   const canWorker = isDesktop && !!me && (assignedIds.has(me.id) || req.claimed_by_user_id === me.id);
 
-  const trigger = async (stage: "dispatch" | "worker") => {
-    setBusy(`create-${stage}`);
+  useEffect(() => {
+    busyRef.current = null;
+    setBusy(null);
     setErr(null);
+  }, [req.id]);
+
+  const beginAction = (action: string) => {
+    if (busyRef.current) return null;
+    const key = `${req.id}:${action}`;
+    busyRef.current = key;
+    setBusy(action);
+    setErr(null);
+    return key;
+  };
+
+  const finishAction = (key: string | null) => {
+    if (key && busyRef.current === key) {
+      busyRef.current = null;
+      setBusy(null);
+    }
+  };
+
+  const trigger = async (stage: "dispatch" | "worker") => {
+    const key = beginAction(`create-${stage}`);
+    if (!key) return;
     try {
       await api.createTaskPlan(req.id, stage);
       await onChange();
       window.setTimeout(() => onChange(), 1400);
     } catch (e: any) {
-      setErr(String(e));
+      if (busyRef.current === key) setErr(String(e));
     } finally {
-      setBusy(null);
+      finishAction(key);
     }
   };
 
   const confirm = async (planId: string) => {
-    setBusy(`confirm-${planId}`);
-    setErr(null);
+    const key = beginAction(`confirm-${planId}`);
+    if (!key) return;
     try {
       await api.confirmTaskPlan(planId);
       await onChange();
     } catch (e: any) {
-      setErr(String(e));
+      if (busyRef.current === key) setErr(String(e));
     } finally {
-      setBusy(null);
+      finishAction(key);
     }
   };
 
   const dismiss = async (planId: string) => {
-    setBusy(`dismiss-${planId}`);
-    setErr(null);
+    const key = beginAction(`dismiss-${planId}`);
+    if (!key) return;
     try {
       await api.dismissTaskPlan(planId);
       await onChange();
     } catch (e: any) {
-      setErr(String(e));
+      if (busyRef.current === key) setErr(String(e));
     } finally {
-      setBusy(null);
+      finishAction(key);
     }
   };
 
@@ -818,8 +910,8 @@ function WorkspaceCard({
           {workspace.phase} · {workspace.progress_percent}%
         </span>
       </div>
-      <div className="mt-3 h-2 overflow-hidden rounded-full bg-stone-200">
-        <div className="h-full rounded-full bg-stone-950 transition-all" style={{ width: `${workspace.progress_percent}%` }} />
+      <div className="mt-3 h-2 overflow-hidden rounded-full bg-[var(--surface-sunken)]">
+        <div className="h-full rounded-full bg-[var(--ink)] transition-all" style={{ width: `${workspace.progress_percent}%` }} />
       </div>
 
       {canEdit ? (

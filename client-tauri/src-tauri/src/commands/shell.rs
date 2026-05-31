@@ -7,38 +7,32 @@ use crate::error::{Error, Result};
 
 /// Open a folder in the OS file browser.
 ///
-/// SECURITY: The JS layer can pass any string. Without validation, a
-/// compromised webview (XSS in attachment preview, malicious deep-link
-/// payload, etc.) could pass `cmd.exe /c <evil>` and the underlying
-/// `explorer.exe` / `open` / `xdg-open` would happily launch it.
-///
-/// Mitigations:
-/// 1. Reject paths containing shell metacharacters / control characters /
-///    embedded NULs that some shells re-parse.
-/// 2. Require the canonical path to live UNDER one of the user's
-///    configured roots (`sync_root`, `drive_sync_root`, or the YQGL
-///    config dir). Anything outside is refused.
-/// 3. Spawn with the path as a single argv arg (`Command::arg`) so even
-///    if `;` / `&&` slipped past #1, the OS file opener doesn't re-parse.
+/// The webview passes a path, but users can reasonably keep projects in
+/// folders such as `R&D`. We therefore validate by filesystem semantics
+/// instead of rejecting ordinary shell metacharacters: control bytes are
+/// refused, the canonical target must stay under a configured root, and the
+/// opener receives the path as a single argv argument via `Command::arg`.
 #[tauri::command]
 pub fn open_folder(state: State<'_, ConfigState>, path: String) -> Result<()> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err(Error::Other("open_folder: empty path".into()));
     }
-    // Reject embedded control chars, shell metacharacters, and obvious
-    // injection attempts before we do any FS work.
-    if trimmed.chars().any(|c| {
-        c == '\0' || c == '\n' || c == '\r' || c == '|' || c == ';' || c == '&'
-            || c == '<' || c == '>' || c == '"' || c == '`' || c == '$' || c == '\x1b'
-    }) {
-        return Err(Error::Other("open_folder: path contains disallowed characters".into()));
+    // Reject embedded control characters / NULs before any FS work. Ordinary
+    // path characters like `&` are allowed because we never invoke a shell.
+    if trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(Error::Other(
+            "open_folder: path contains disallowed characters".into(),
+        ));
     }
 
     let target = PathBuf::from(trimmed);
     // Reject paths with `..` segments — they could escape an allowed root
     // even after canonicalization if the root itself contains a symlink.
-    if target.components().any(|c| matches!(c, Component::ParentDir)) {
+    if target
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
         return Err(Error::Other("open_folder: path traversal rejected".into()));
     }
 
@@ -101,19 +95,29 @@ pub fn open_folder(state: State<'_, ConfigState>, path: String) -> Result<()> {
             canon_target.display()
         )));
     }
+    if canon_target.exists() {
+        if !canon_target.is_dir() {
+            return Err(Error::Other(format!(
+                "open_folder: target is not a folder: {}",
+                canon_target.display()
+            )));
+        }
+    } else {
+        std::fs::create_dir_all(&canon_target)?;
+    }
 
     let arg = canon_target.as_os_str();
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("explorer").arg(arg).spawn().ok();
+        std::process::Command::new("explorer").arg(arg).spawn()?;
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open").arg(arg).spawn().ok();
+        std::process::Command::new("open").arg(arg).spawn()?;
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        std::process::Command::new("xdg-open").arg(arg).spawn().ok();
+        std::process::Command::new("xdg-open").arg(arg).spawn()?;
     }
     Ok(())
 }

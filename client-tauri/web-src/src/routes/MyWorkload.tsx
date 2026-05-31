@@ -23,14 +23,20 @@ export function MyWorkload() {
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
+    let alive = true;
     Promise.all([
       clientJson<Workload[]>("/api/planning/workload"),
       clientJson<{ id: string } | null>("/api/auth/me"),
     ]).then(([list, me]) => {
+      if (!alive) return;
       const arr = Array.isArray(list) ? list : [];
       setMine(arr.find((w) => w.user_id === me?.id) ?? null);
-    }).catch((e) => setErr(String(e)))
-      .finally(() => setLoaded(true));
+    }).catch((e) => {
+      if (alive) setErr(String(e));
+    }).finally(() => {
+      if (alive) setLoaded(true);
+    });
+    return () => { alive = false; };
   }, []);
 
   if (!loaded) return <div className="flex-1 p-6">加载中…</div>;

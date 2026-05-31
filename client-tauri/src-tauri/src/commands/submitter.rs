@@ -10,7 +10,6 @@
 //! Keeping these as plain JSON pass-throughs means schema drift on the backend
 //! doesn't immediately break compilation; the frontend handles shape.
 
-use std::fs::OpenOptions;
 use std::path::PathBuf;
 
 use tauri::{AppHandle, State};
@@ -18,8 +17,12 @@ use tauri::{AppHandle, State};
 use crate::config::ConfigState;
 use crate::error::Result;
 use crate::http;
-use crate::sync::{ensure_dir_inside_root, ensure_parent_inside_root, safe_component};
-use crate::upload::{upload_file, UploadUrls};
+use crate::operation_locks::{ProjectDriveOpGuard, RequirementOpGuard};
+use crate::sync::{
+    download_response_to_tmp, ensure_dir_inside_root, ensure_parent_inside_root,
+    replace_file_preserving_existing, safe_component,
+};
+use crate::upload::{upload_file_with_progress_id, UploadUrls};
 
 /// Clone the shared `ConfigState` for use in moved closures / futures.
 /// `ConfigState::clone` is cheap (Arc bump) and — critically — preserves
@@ -42,7 +45,11 @@ pub async fn list_my_projects(state: State<'_, ConfigState>) -> Result<serde_jso
     let client = http::client(&state);
     let url = http::url(&state, "/api/projects?state=active");
     Ok(http::with_auth(client.get(&url), &state)
-        .send().await?.error_for_status()?.json().await?)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?)
 }
 
 #[tauri::command]
@@ -52,9 +59,16 @@ pub async fn list_users(
 ) -> Result<serde_json::Value> {
     let client = http::client(&state);
     let q = search.unwrap_or_default();
-    let url = http::url(&state, &format!("/api/users?search={}", urlencoding::encode(&q)));
+    let url = http::url(
+        &state,
+        &format!("/api/users?search={}", urlencoding::encode(&q)),
+    );
     Ok(http::with_auth(client.get(&url), &state)
-        .send().await?.error_for_status()?.json().await?)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?)
 }
 
 // ---------- B. Create / edit / dispatch / submit ----------
@@ -69,9 +83,11 @@ pub async fn create_requirement(
     let url = http::url(&state, &format!("/api/projects/{project_id}/requirements"));
     Ok(http::with_auth(client.post(&url), &state)
         .json(&body)
-        .send().await?
+        .send()
+        .await?
         .error_for_status()?
-        .json().await?)
+        .json()
+        .await?)
 }
 
 #[tauri::command]
@@ -84,9 +100,11 @@ pub async fn patch_planning(
     let url = http::url(&state, &format!("/api/requirements/{req_id}/planning"));
     Ok(http::with_auth(client.patch(&url), &state)
         .json(&body)
-        .send().await?
+        .send()
+        .await?
         .error_for_status()?
-        .json().await?)
+        .json()
+        .await?)
 }
 
 #[tauri::command]
@@ -99,9 +117,11 @@ pub async fn patch_schedule(
     let url = http::url(&state, &format!("/api/requirements/{req_id}/schedule"));
     Ok(http::with_auth(client.patch(&url), &state)
         .json(&body)
-        .send().await?
+        .send()
+        .await?
         .error_for_status()?
-        .json().await?)
+        .json()
+        .await?)
 }
 
 #[tauri::command]
@@ -118,22 +138,29 @@ pub async fn put_assignees(
             "lead_user_id": lead_user_id,
             "collaborator_user_ids": collaborator_user_ids,
         }))
-        .send().await?
+        .send()
+        .await?
         .error_for_status()?
-        .json().await?)
+        .json()
+        .await?)
 }
 
 #[tauri::command]
 pub async fn submit_requirement(
+    app: AppHandle,
     state: State<'_, ConfigState>,
     req_id: String,
 ) -> Result<serde_json::Value> {
     let client = http::client(&state);
     let url = http::url(&state, &format!("/api/requirements/{req_id}/submit"));
-    Ok(http::with_auth(client.post(&url), &state)
-        .send().await?
+    let out = http::with_auth(client.post(&url), &state)
+        .send()
+        .await?
         .error_for_status()?
-        .json().await?)
+        .json()
+        .await?;
+    crate::spec_watch::stop_with_app(&app, &req_id);
+    Ok(out)
 }
 
 /// Composite: finalize the summary (so backend will accept submit) then submit.
@@ -141,6 +168,7 @@ pub async fn submit_requirement(
 /// chat because the wizard already collected structured info.
 #[tauri::command]
 pub async fn finalize_and_submit(
+    app: AppHandle,
     state: State<'_, ConfigState>,
     req_id: String,
     summary_md: Option<String>,
@@ -148,29 +176,40 @@ pub async fn finalize_and_submit(
 ) -> Result<serde_json::Value> {
     let client = http::client(&state);
 
-    let fin_url = http::url(&state, &format!("/api/requirements/{req_id}/finalize-summary"));
+    let fin_url = http::url(
+        &state,
+        &format!("/api/requirements/{req_id}/finalize-summary"),
+    );
     http::with_auth(client.post(&fin_url), &state)
         .json(&serde_json::json!({ "summary_md": summary_md, "title": title }))
-        .send().await?
+        .send()
+        .await?
         .error_for_status()?;
 
     let submit_url = http::url(&state, &format!("/api/requirements/{req_id}/submit"));
-    Ok(http::with_auth(client.post(&submit_url), &state)
-        .send().await?
+    let out = http::with_auth(client.post(&submit_url), &state)
+        .send()
+        .await?
         .error_for_status()?
-        .json().await?)
+        .json()
+        .await?;
+    crate::spec_watch::stop_with_app(&app, &req_id);
+    Ok(out)
 }
 
 #[tauri::command]
 pub async fn delete_requirement(
+    app: AppHandle,
     state: State<'_, ConfigState>,
     req_id: String,
 ) -> Result<()> {
     let client = http::client(&state);
     let url = http::url(&state, &format!("/api/requirements/{req_id}"));
     http::with_auth(client.delete(&url), &state)
-        .send().await?
+        .send()
+        .await?
         .error_for_status()?;
+    crate::spec_watch::stop_with_app(&app, &req_id);
     Ok(())
 }
 
@@ -186,9 +225,11 @@ pub async fn set_user_admin(
     let url = http::url(&state, &format!("/api/users/{user_id}/admin"));
     Ok(http::with_auth(client.put(&url), &state)
         .json(&serde_json::json!({ "is_admin": is_admin }))
-        .send().await?
+        .send()
+        .await?
         .error_for_status()?
-        .json().await?)
+        .json()
+        .await?)
 }
 
 // ---------- I. Tray unread badge ----------
@@ -224,7 +265,11 @@ pub async fn chat_messages(
     let client = http::client(&state);
     let url = http::url(&state, &format!("/api/requirements/{req_id}/chat/messages"));
     Ok(http::with_auth(client.get(&url), &state)
-        .send().await?.error_for_status()?.json().await?)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?)
 }
 
 #[tauri::command]
@@ -237,33 +282,38 @@ pub async fn post_chat_answer(
     let url = http::url(&state, &format!("/api/requirements/{req_id}/chat/answer"));
     Ok(http::with_auth(client.post(&url), &state)
         .json(&body)
-        .send().await?
+        .send()
+        .await?
         .error_for_status()?
-        .json().await?)
+        .json()
+        .await?)
 }
 
 #[tauri::command]
 pub async fn auto_process(
+    app: AppHandle,
     state: State<'_, ConfigState>,
     req_id: String,
 ) -> Result<serde_json::Value> {
     let client = http::client(&state);
     let url = http::url(&state, &format!("/api/requirements/{req_id}/auto-process"));
-    Ok(http::with_auth(client.post(&url), &state)
-        .send().await?
+    let out = http::with_auth(client.post(&url), &state)
+        .send()
+        .await?
         .error_for_status()?
-        .json().await?)
+        .json()
+        .await?;
+    crate::spec_watch::stop_with_app(&app, &req_id);
+    Ok(out)
 }
 
 #[tauri::command]
-pub async fn delete_user(
-    state: State<'_, ConfigState>,
-    user_id: String,
-) -> Result<()> {
+pub async fn delete_user(state: State<'_, ConfigState>, user_id: String) -> Result<()> {
     let client = http::client(&state);
     let url = http::url(&state, &format!("/api/users/{user_id}"));
     http::with_auth(client.delete(&url), &state)
-        .send().await?
+        .send()
+        .await?
         .error_for_status()?;
     Ok(())
 }
@@ -279,9 +329,11 @@ pub async fn create_project(
     let url = http::url(&state, "/api/projects");
     Ok(http::with_auth(client.post(&url), &state)
         .json(&serde_json::json!({ "name": name, "slug": slug, "description": description }))
-        .send().await?
+        .send()
+        .await?
         .error_for_status()?
-        .json().await?)
+        .json()
+        .await?)
 }
 
 #[tauri::command]
@@ -292,9 +344,11 @@ pub async fn delete_project(
     let client = http::client(&state);
     let url = http::url(&state, &format!("/api/projects/{project_id}"));
     Ok(http::with_auth(client.delete(&url), &state)
-        .send().await?
+        .send()
+        .await?
         .error_for_status()?
-        .json().await?)
+        .json()
+        .await?)
 }
 
 // ---------- F. Project Drive (shared per-project files) ----------
@@ -307,7 +361,11 @@ pub async fn list_drive_root(
     let client = http::client(&state);
     let url = http::url(&state, &format!("/api/projects/{project_id}/drive"));
     Ok(http::with_auth(client.get(&url), &state)
-        .send().await?.error_for_status()?.json().await?)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?)
 }
 
 #[tauri::command]
@@ -316,36 +374,47 @@ pub async fn upload_drive_item(
     state: State<'_, ConfigState>,
     project_id: String,
     file_path: String,
+    op_id: Option<String>,
 ) -> Result<serde_json::Value> {
+    let _active = ProjectDriveOpGuard::acquire(&project_id, "该项目网盘正在上传或同步中，请稍候")?;
     let state_arc = owned_state(&state);
     let path = PathBuf::from(&file_path);
-    let filename = path.file_name()
+    let filename = path
+        .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "drop.bin".to_string());
-    let mime = mime_guess::from_path(&path).first_or_octet_stream().essence_str().to_string();
+    let mime = mime_guess::from_path(&path)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_string();
 
     let proj_for_urls = project_id.clone();
+    let base = http::base_url(&state_arc);
     let urls = UploadUrls {
         init: {
-            let s = state_arc.clone();
+            let b = base.clone();
             let proj = proj_for_urls.clone();
-            move || http::url(&s, &format!("/api/projects/{proj}/drive/upload/init"))
+            move || http::url_from_base(&b, &format!("/api/projects/{proj}/drive/upload/init"))
         },
         chunk: {
-            let s = state_arc.clone();
+            let b = base.clone();
             let proj = proj_for_urls.clone();
-            move |idx: usize, upload_id: &str| http::url(
-                &s,
-                &format!("/api/projects/{proj}/drive/upload/{upload_id}/chunk/{idx}"),
-            )
+            move |idx: usize, upload_id: &str| {
+                http::url_from_base(
+                    &b,
+                    &format!("/api/projects/{proj}/drive/upload/{upload_id}/chunk/{idx}"),
+                )
+            }
         },
         finalize: {
-            let s = state_arc.clone();
+            let b = base.clone();
             let proj = proj_for_urls.clone();
-            move |upload_id: &str| http::url(
-                &s,
-                &format!("/api/projects/{proj}/drive/upload/{upload_id}/finalize"),
-            )
+            move |upload_id: &str| {
+                http::url_from_base(
+                    &b,
+                    &format!("/api/projects/{proj}/drive/upload/{upload_id}/finalize"),
+                )
+            }
         },
     };
 
@@ -353,17 +422,19 @@ pub async fn upload_drive_item(
     // `parent_id` omitted = upload to project root.
     let extras = serde_json::json!({ "conflict": "rename" });
 
-    upload_file(
+    upload_file_with_progress_id(
         &app,
         &state_arc,
-        &project_id,  // tagged as the "channel" for upload-progress events
+        &project_id, // tagged as the "channel" for upload-progress events
         &path,
         &filename,
         Some(&mime),
         urls,
         "drive-upload-progress",
         Some(extras),
-    ).await
+        op_id.as_deref(),
+    )
+    .await
 }
 
 // ---------- D. Verification / revision (used by M5's ReviewDelivery) ----------
@@ -393,7 +464,11 @@ pub async fn list_attachments(
     let client = http::client(&state);
     let url = http::url(&state, &format!("/api/requirements/{req_id}/attachments"));
     Ok(http::with_auth(client.get(&url), &state)
-        .send().await?.error_for_status()?.json().await?)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?)
 }
 
 #[tauri::command]
@@ -402,37 +477,51 @@ pub async fn upload_attachment(
     state: State<'_, ConfigState>,
     req_id: String,
     file_path: String,
+    op_id: Option<String>,
 ) -> Result<serde_json::Value> {
     let state_arc = owned_state(&state);
     let path = PathBuf::from(&file_path);
-    let filename = path.file_name()
+    let filename = path
+        .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "upload.bin".to_string());
-    let mime = mime_guess::from_path(&path).first_or_octet_stream().essence_str().to_string();
+    let mime = mime_guess::from_path(&path)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_string();
 
     let req_for_urls = req_id.clone();
-    let s = state_arc.clone();
+    let base = http::base_url(&state_arc);
     let urls = UploadUrls {
-        init: move || http::url(&s, &format!("/api/requirements/{req_for_urls}/upload/init")),
+        init: {
+            let b = base.clone();
+            move || {
+                http::url_from_base(&b, &format!("/api/requirements/{req_for_urls}/upload/init"))
+            }
+        },
         chunk: {
-            let s = state_arc.clone();
+            let b = base.clone();
             let req = req_id.clone();
-            move |idx: usize, upload_id: &str| http::url(
-                &s,
-                &format!("/api/requirements/{req}/upload/{upload_id}/chunk/{idx}"),
-            )
+            move |idx: usize, upload_id: &str| {
+                http::url_from_base(
+                    &b,
+                    &format!("/api/requirements/{req}/upload/{upload_id}/chunk/{idx}"),
+                )
+            }
         },
         finalize: {
-            let s = state_arc.clone();
+            let b = base.clone();
             let req = req_id.clone();
-            move |upload_id: &str| http::url(
-                &s,
-                &format!("/api/requirements/{req}/upload/{upload_id}/finalize"),
-            )
+            move |upload_id: &str| {
+                http::url_from_base(
+                    &b,
+                    &format!("/api/requirements/{req}/upload/{upload_id}/finalize"),
+                )
+            }
         },
     };
 
-    upload_file(
+    upload_file_with_progress_id(
         &app,
         &state_arc,
         &req_id,
@@ -442,7 +531,9 @@ pub async fn upload_attachment(
         urls,
         "upload-progress",
         None,
-    ).await
+        op_id.as_deref(),
+    )
+    .await
 }
 
 // ---------- E. Spec folder watcher ----------
@@ -459,21 +550,30 @@ pub async fn start_spec_watcher(
 }
 
 #[tauri::command]
-pub fn stop_spec_watcher(req_id: String) {
-    crate::spec_watch::stop(&req_id);
+pub fn stop_spec_watcher(app: AppHandle, req_id: String) {
+    crate::spec_watch::stop_with_app(&app, &req_id);
 }
 
 #[tauri::command]
-pub async fn open_spec_folder(
-    state: State<'_, ConfigState>,
-    req_id: String,
-) -> Result<()> {
+pub fn spec_watcher_status(req_id: String) -> bool {
+    crate::spec_watch::is_watching(&req_id)
+}
+
+#[tauri::command]
+pub async fn open_spec_folder(state: State<'_, ConfigState>, req_id: String) -> Result<()> {
     // Re-derive project_slug + code so we don't need to round-trip in JS.
     let client = http::client(&state);
     let url = http::url(&state, &format!("/api/requirements/{req_id}"));
     let meta: serde_json::Value = http::with_auth(client.get(&url), &state)
-        .send().await?.error_for_status()?.json().await?;
-    let slug = meta.get("project_slug").and_then(|v| v.as_str()).unwrap_or("unknown");
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let slug = meta
+        .get("project_slug")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
     let code = meta.get("code").and_then(|v| v.as_str()).unwrap_or(&req_id);
 
     let sync_root = state.read().sync_root.clone();
@@ -492,30 +592,69 @@ pub async fn open_spec_folder(
 pub async fn download_delivery(
     state: State<'_, ConfigState>,
     req_id: String,
+    delivery_id: Option<String>,
 ) -> Result<serde_json::Value> {
-    use std::io::Write;
+    let _active = RequirementOpGuard::acquire(&req_id, "该需求正在下载交付物，请稍候")?;
     let client = http::client(&state);
+    let base = http::base_url(&state);
 
-    // 1. find the latest delivery for this requirement
-    let list_url = http::url(&state, &format!("/api/requirements/{req_id}/deliveries"));
+    // 1. Find the exact delivery the user clicked, or the latest one for
+    // legacy callers that only pass req_id.
+    let list_url = http::url_from_base(&base, &format!("/api/requirements/{req_id}/deliveries"));
     let deliveries: serde_json::Value = http::with_auth(client.get(&list_url), &state)
-        .send().await?.error_for_status()?.json().await?;
-    let arr = deliveries.as_array()
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let arr = deliveries
+        .as_array()
         .ok_or_else(|| crate::error::Error::Other("deliveries response not an array".into()))?;
-    let latest = arr.iter()
-        .max_by_key(|d| d.get("round").and_then(|r| r.as_i64()).unwrap_or(0))
-        .ok_or_else(|| crate::error::Error::Other("no deliveries yet".into()))?;
-    let delivery_id = latest.get("id").and_then(|v| v.as_str())
+    let selected = if let Some(target_id) = delivery_id.as_deref() {
+        arr.iter()
+            .find(|d| d.get("id").and_then(|v| v.as_str()) == Some(target_id))
+    } else {
+        arr.iter()
+            .max_by_key(|d| d.get("round").and_then(|r| r.as_i64()).unwrap_or(0))
+    }
+    .ok_or_else(|| {
+        crate::error::Error::Other(if delivery_id.is_some() {
+            "delivery no longer exists".into()
+        } else {
+            "no deliveries yet".into()
+        })
+    })?;
+    let delivery_id = selected
+        .get("id")
+        .and_then(|v| v.as_str())
         .ok_or_else(|| crate::error::Error::Other("delivery missing id".into()))?
         .to_string();
-    let round = latest.get("round").and_then(|v| v.as_i64()).unwrap_or(1);
+    let round = selected.get("round").and_then(|v| v.as_i64()).unwrap_or(1);
+    let expected_size = selected.get("package_size").and_then(|v| v.as_u64());
+    let expected_sha = selected
+        .get("package_sha256")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
 
     // 2. Look up project_slug + code so we know where on disk to drop the zip.
-    let req_url = http::url(&state, &format!("/api/requirements/{req_id}"));
+    let req_url = http::url_from_base(&base, &format!("/api/requirements/{req_id}"));
     let req_meta: serde_json::Value = http::with_auth(client.get(&req_url), &state)
-        .send().await?.error_for_status()?.json().await?;
-    let slug = req_meta.get("project_slug").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
-    let code = req_meta.get("code").and_then(|v| v.as_str()).unwrap_or(&req_id).to_string();
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let slug = req_meta
+        .get("project_slug")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let code = req_meta
+        .get("code")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&req_id)
+        .to_string();
 
     let sync_root = state.read().sync_root.clone();
     let dest_dir = PathBuf::from(&sync_root)
@@ -523,28 +662,50 @@ pub async fn download_delivery(
         .join(safe_component(&code, "requirement")?)
         .join("deliveries");
     ensure_dir_inside_root(&PathBuf::from(&sync_root), &dest_dir).await?;
-    std::fs::create_dir_all(&dest_dir)?;
+    tokio::fs::create_dir_all(&dest_dir).await?;
     ensure_dir_inside_root(&PathBuf::from(&sync_root), &dest_dir).await?;
     let dest_path = dest_dir.join(format!("round-{round}.zip"));
     ensure_parent_inside_root(&PathBuf::from(&sync_root), &dest_path).await?;
-    if let Ok(meta) = std::fs::symlink_metadata(&dest_path) {
+    if let Ok(meta) = tokio::fs::symlink_metadata(&dest_path).await {
         if meta.file_type().is_symlink() {
-            return Err(crate::error::Error::Other("refusing to overwrite symlink delivery package".into()));
+            return Err(crate::error::Error::Other(
+                "refusing to overwrite symlink delivery package".into(),
+            ));
         }
         if meta.is_dir() {
-            return Err(crate::error::Error::Other("delivery package path is a directory".into()));
+            return Err(crate::error::Error::Other(
+                "delivery package path is a directory".into(),
+            ));
         }
-        std::fs::remove_file(&dest_path)?;
     }
 
     // 3. Stream the package to disk.
-    let dl_url = http::url(&state, &format!("/api/deliveries/{delivery_id}/package"));
-    let mut resp = http::with_auth(client.get(&dl_url), &state)
-        .send().await?.error_for_status()?;
-    let mut f = OpenOptions::new().write(true).create_new(true).open(&dest_path)?;
-    while let Some(chunk) = resp.chunk().await? {
-        f.write_all(&chunk)?;
+    let dl_url = http::url_from_base(&base, &format!("/api/deliveries/{delivery_id}/package"));
+    let resp = http::with_auth(client.get(&dl_url), &state)
+        .send()
+        .await?
+        .error_for_status()?;
+    let tmp_path =
+        dest_path.with_extension(format!("zip.{}.download", uuid::Uuid::new_v4().simple()));
+    ensure_parent_inside_root(&PathBuf::from(&sync_root), &tmp_path).await?;
+    let (downloaded_size, actual_sha) = download_response_to_tmp(resp, &tmp_path).await?;
+    if let Some(want) = expected_size {
+        if downloaded_size != want {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(crate::error::Error::Other(format!(
+                "delivery package size mismatch: expected {want}, got {downloaded_size}"
+            )));
+        }
     }
+    if let Some(want) = expected_sha {
+        if actual_sha != want {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(crate::error::Error::Other(
+                "delivery package sha256 mismatch".into(),
+            ));
+        }
+    }
+    replace_file_preserving_existing(&dest_path, &tmp_path).await?;
 
     Ok(serde_json::json!({
         "delivery_id": delivery_id,
@@ -563,7 +724,9 @@ pub async fn request_revision(
     let url = http::url(&state, &format!("/api/requirements/{req_id}/revisions"));
     Ok(http::with_auth(client.post(&url), &state)
         .json(&serde_json::json!({ "reason_md": reason_md }))
-        .send().await?
+        .send()
+        .await?
         .error_for_status()?
-        .json().await?)
+        .json()
+        .await?)
 }

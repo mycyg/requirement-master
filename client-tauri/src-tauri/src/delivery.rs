@@ -5,16 +5,23 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 use zip::write::SimpleFileOptions;
 use zip::CompressionMethod;
 
 use crate::config::ConfigState;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::http;
 use crate::upload::{upload_file, UploadUrls};
 
-const EXCLUDE: &[&str] = &[".git", "node_modules", ".venv", "__pycache__", ".idea", ".vscode"];
+const EXCLUDE: &[&str] = &[
+    ".git",
+    "node_modules",
+    ".venv",
+    "__pycache__",
+    ".idea",
+    ".vscode",
+];
 
 pub async fn start_delivery(
     app: AppHandle,
@@ -31,38 +38,62 @@ pub async fn start_delivery(
     let sync_root = { state.read().sync_root.clone() };
     crate::sync::ensure_dir_inside_root(Path::new(&sync_root), &folder)
         .await
-        .map_err(|e| crate::error::Error::Other(format!(
-            "交付目录必须在同步根目录（{sync_root}）内：{e}"
-        )))?;
+        .map_err(|e| {
+            crate::error::Error::Other(format!("交付目录必须在同步根目录（{sync_root}）内：{e}"))
+        })?;
 
     let zip_path = std::env::temp_dir().join(format!("yqgl-delivery-{req_id}.zip"));
-    zip_dir(&folder, &zip_path)?;
+    let _ = app.emit(
+        "delivery-progress",
+        crate::upload::UploadProgress {
+            req_id: req_id.clone(),
+            op_id: None,
+            phase: "zip".to_string(),
+            sent: 0,
+            total: 0,
+        },
+    );
+    {
+        let folder = folder.clone();
+        let zip_target = zip_path.clone();
+        let zip_result =
+            tauri::async_runtime::spawn_blocking(move || zip_dir(&folder, &zip_target))
+                .await
+                .map_err(|e| Error::Other(format!("zip task failed: {e}")))
+                .and_then(|inner| inner);
+        cleanup_partial_zip(&zip_path, zip_result)?;
+    }
 
     // Hand off to the shared uploader. Delivery uses a slightly different URL
     // template than the regular attachment upload, so we provide our own.
+    let base = http::base_url(&state);
     let urls = UploadUrls {
         init: {
-            let s = state.clone();
+            let b = base.clone();
             let req = req_id.clone();
-            move || http::url(&s, &format!("/api/requirements/{req}/delivery/init"))
+            move || http::url_from_base(&b, &format!("/api/requirements/{req}/delivery/init"))
         },
         chunk: {
-            let s = state.clone();
+            let b = base.clone();
             let req = req_id.clone();
             // Backend route is path-param style:
             // PUT /requirements/{req}/delivery/{upload_id}/chunk/{idx}
-            move |idx: usize, upload_id: &str| http::url(
-                &s,
-                &format!("/api/requirements/{req}/delivery/{upload_id}/chunk/{idx}"),
-            )
+            move |idx: usize, upload_id: &str| {
+                http::url_from_base(
+                    &b,
+                    &format!("/api/requirements/{req}/delivery/{upload_id}/chunk/{idx}"),
+                )
+            }
         },
         finalize: {
-            let s = state.clone();
+            let b = base.clone();
             let req = req_id.clone();
-            move |upload_id: &str| http::url(
-                &s,
-                &format!("/api/requirements/{req}/delivery/{upload_id}/finalize"),
-            )
+            move |upload_id: &str| {
+                http::url_from_base(
+                    &b,
+                    &format!("/api/requirements/{req}/delivery/{upload_id}/finalize"),
+                )
+            }
         },
     };
 
@@ -80,9 +111,17 @@ pub async fn start_delivery(
         urls,
         "delivery-progress",
         None,
-    ).await;
+    )
+    .await;
     let _ = std::fs::remove_file(&zip_path);
     upload_result.map(|_| ())
+}
+
+fn cleanup_partial_zip(zip_path: &Path, result: Result<usize>) -> Result<usize> {
+    if result.is_err() {
+        let _ = std::fs::remove_file(zip_path);
+    }
+    result
 }
 
 fn zip_dir(src: &Path, out: &Path) -> Result<usize> {
@@ -107,7 +146,9 @@ fn walk(
     for entry in std::fs::read_dir(cur)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
-        if EXCLUDE.iter().any(|e| name == *e) { continue; }
+        if EXCLUDE.iter().any(|e| name == *e) {
+            continue;
+        }
         let path = entry.path();
         let ft = entry.file_type()?;
         if ft.is_symlink() {
@@ -117,18 +158,27 @@ fn walk(
         let resolved = match path.canonicalize() {
             Ok(v) => v,
             Err(e) => {
-                tracing::warn!("delivery walk: skipping unreadable entry {}: {e}", path.display());
+                tracing::warn!(
+                    "delivery walk: skipping unreadable entry {}: {e}",
+                    path.display()
+                );
                 continue;
             }
         };
         if !resolved.starts_with(base) {
-            tracing::warn!("delivery walk: skipping out-of-base entry {}", path.display());
+            tracing::warn!(
+                "delivery walk: skipping out-of-base entry {}",
+                path.display()
+            );
             continue;
         }
         let rel = match resolved.strip_prefix(base) {
             Ok(r) => r.to_string_lossy().replace('\\', "/"),
             Err(_) => {
-                tracing::warn!("delivery walk: skipping out-of-base entry {}", path.display());
+                tracing::warn!(
+                    "delivery walk: skipping out-of-base entry {}",
+                    path.display()
+                );
                 continue;
             }
         };
@@ -143,4 +193,21 @@ fn walk(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_partial_zip_removes_temp_zip_on_zip_error() {
+        let zip_path =
+            std::env::temp_dir().join(format!("yqgl-partial-{}.zip", std::process::id()));
+        std::fs::write(&zip_path, b"partial zip").unwrap();
+
+        let result = cleanup_partial_zip(&zip_path, Err(Error::Other("zip failed".to_string())));
+
+        assert!(result.is_err());
+        assert!(!zip_path.exists());
+    }
 }

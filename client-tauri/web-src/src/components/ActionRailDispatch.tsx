@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Check,
@@ -18,7 +18,11 @@ import { Button, Card, Modal, Textarea, toast, isSubmitter, isAdmin } from "@yqg
 import type { Requirement } from "@yqgl/shared";
 import { invoke } from "@/lib/tauri";
 import { AssigneeSelector } from "@/components/AssigneeSelector";
-import { FileAttachRail } from "@/components/FileAttachRail";
+import {
+  FileAttachRail,
+  hasActiveManualAttachmentUpload,
+  useManualAttachmentUploadBusy,
+} from "@/components/FileAttachRail";
 
 /**
  * 派活 Space 在 TaskDetail 里挂载的操作面板。根据 status 给出不同入口：
@@ -42,37 +46,98 @@ export function ActionRailDispatch({ req, me, onChange }: Props) {
   const nav = useNavigate();
   const [submitOpen, setSubmitOpen] = useState(false);
   const [assigneesOpen, setAssigneesOpen] = useState(false);
+  const [assigneesSaving, setAssigneesSaving] = useState(false);
   const [reviseOpen, setReviseOpen] = useState(false);
   const [acceptOpen, setAcceptOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const actionBusyRef = useRef(false);
+  const reqIdRef = useRef(req.id);
+  const actionTokenRef = useRef(0);
+  const sideActionTokenRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      actionTokenRef.current++;
+      sideActionTokenRef.current++;
+      actionBusyRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    reqIdRef.current = req.id;
+    actionTokenRef.current++;
+    sideActionTokenRef.current++;
+    actionBusyRef.current = false;
+    setBusy(false);
+    setAssigneesSaving(false);
+  }, [req.id]);
 
   const meIsSubmitter = isSubmitter(req, me);
   const meIsAdmin = isAdmin(me);
+  const manualAttachmentBusy = useManualAttachmentUploadBusy(req.id);
   // Submitters always; admins also (they can manage anyone's requirements).
   if (!meIsSubmitter && !meIsAdmin) return null;
 
-  const submit = async () => {
+  const actionInFlight = busy || actionBusyRef.current;
+  const closeSubmit = () => { if (!actionBusyRef.current) setSubmitOpen(false); };
+  const closeAccept = () => { if (!actionBusyRef.current) setAcceptOpen(false); };
+  const closeRevise = () => { if (!actionBusyRef.current) setReviseOpen(false); };
+
+  const runExclusive = async (actionReqId: string, fn: (isCurrent: () => boolean) => Promise<void>) => {
+    if (actionBusyRef.current) return;
+    const token = ++actionTokenRef.current;
+    const isCurrent = () => mountedRef.current && reqIdRef.current === actionReqId && actionTokenRef.current === token;
+    actionBusyRef.current = true;
     setBusy(true);
     try {
-      await invoke("submit_requirement", { reqId: req.id });
+      await fn(isCurrent);
+    } finally {
+      if (isCurrent()) {
+        actionBusyRef.current = false;
+        setBusy(false);
+      }
+    }
+  };
+
+  const toastCurrentActionError = (actionReqId: string, actionToken: number, title: string, error: unknown) => {
+    if (mountedRef.current && reqIdRef.current === actionReqId && actionTokenRef.current === actionToken) {
+      toast({ title, description: String(error), tone: "error" });
+    }
+  };
+
+  const submit = async () => {
+    const actionReqId = req.id;
+    if (hasActiveManualAttachmentUpload(actionReqId)) {
+      toast({ title: "附件还在上传中", description: "等上传完成后再投递，避免漏文件。", tone: "warn" });
+      return;
+    }
+    const actionToken = actionTokenRef.current + 1;
+    await runExclusive(actionReqId, async (isCurrent) => {
+      await invoke("submit_requirement", { reqId: actionReqId });
+      if (!isCurrent()) return;
       toast({ title: "已投递", description: "等接单人接走，会在「投递池」里看到。", tone: "success" });
       setSubmitOpen(false);
       onChange();
-    } catch (e: any) {
-      toast({ title: "投递失败", description: String(e), tone: "error" });
-    } finally { setBusy(false); }
+    }).catch((e: any) => {
+      toastCurrentActionError(actionReqId, actionToken, "投递失败", e);
+    });
   };
 
   const acceptIt = async (note: string) => {
-    setBusy(true);
-    try {
-      await invoke("accept_requirement", { reqId: req.id, note: note || null });
+    const actionReqId = req.id;
+    const actionToken = actionTokenRef.current + 1;
+    await runExclusive(actionReqId, async (isCurrent) => {
+      await invoke("accept_requirement", { reqId: actionReqId, note: note || null });
+      if (!isCurrent()) return;
       toast({ title: "验收通过", description: "需求已归档。", tone: "success" });
       setAcceptOpen(false);
       onChange();
-    } catch (e: any) {
-      toast({ title: "验收失败", description: String(e), tone: "error" });
-    } finally { setBusy(false); }
+    }).catch((e: any) => {
+      toastCurrentActionError(actionReqId, actionToken, "验收失败", e);
+    });
   };
 
   const reviseIt = async (reason: string) => {
@@ -80,47 +145,61 @@ export function ActionRailDispatch({ req, me, onChange }: Props) {
       toast({ title: "请写一下哪里需要返工", tone: "warn" });
       return;
     }
-    setBusy(true);
-    try {
-      await invoke("request_revision", { reqId: req.id, reasonMd: reason.trim() });
+    const actionReqId = req.id;
+    const actionToken = actionTokenRef.current + 1;
+    await runExclusive(actionReqId, async (isCurrent) => {
+      await invoke("request_revision", { reqId: actionReqId, reasonMd: reason.trim() });
+      if (!isCurrent()) return;
       toast({ title: "已打回返工", description: "接单人会收到通知。", tone: "info" });
       setReviseOpen(false);
       onChange();
-    } catch (e: any) {
-      toast({ title: "打回失败", description: String(e), tone: "error" });
-    } finally { setBusy(false); }
+    }).catch((e: any) => {
+      toastCurrentActionError(actionReqId, actionToken, "打回失败", e);
+    });
   };
 
   const downloadDelivery = async () => {
-    setBusy(true);
-    try {
-      await invoke("download_delivery", { reqId: req.id });
+    const actionReqId = req.id;
+    const actionToken = actionTokenRef.current + 1;
+    await runExclusive(actionReqId, async (isCurrent) => {
+      await invoke("download_delivery", { reqId: actionReqId });
+      if (!isCurrent()) return;
       toast({ title: "已发起下载", description: "查看本地交付目录可看到 zip 文件。", tone: "info" });
-    } catch (e: any) {
-      toast({ title: "下载失败", description: String(e), tone: "error" });
-    } finally { setBusy(false); }
+    }).catch((e: any) => {
+      toastCurrentActionError(actionReqId, actionToken, "下载失败", e);
+    });
   };
 
   const deleteIt = async () => {
+    if (actionBusyRef.current) return;
+    const actionReqId = req.id;
     if (!confirm(`确定彻底删除需求「${req.code} · ${req.title || "未命名"}」吗？此操作不可撤销。`)) return;
-    setBusy(true);
-    try {
-      await invoke("delete_requirement", { reqId: req.id });
+    const actionToken = actionTokenRef.current + 1;
+    await runExclusive(actionReqId, async (isCurrent) => {
+      await invoke("delete_requirement", { reqId: actionReqId });
+      if (!isCurrent()) return;
       toast({ title: "已删除", tone: "info" });
       nav("/");
-    } catch (e: any) {
-      toast({ title: "删除失败", description: String(e), tone: "error" });
-    } finally { setBusy(false); }
+    }).catch((e: any) => {
+      toastCurrentActionError(actionReqId, actionToken, "删除失败", e);
+    });
   };
 
   const openDeliveryFolder = async () => {
+    if (actionBusyRef.current) return;
+    const actionReqId = req.id;
+    const token = ++sideActionTokenRef.current;
+    const projectSlug = req.project_slug;
+    const code = req.code;
+    const isCurrent = () => mountedRef.current && reqIdRef.current === actionReqId && sideActionTokenRef.current === token;
     try {
       const cfg = await invoke<{ sync_root: string }>("get_config");
+      if (!isCurrent()) return;
       await invoke("open_folder", {
-        path: `${cfg.sync_root}\\${req.project_slug}\\${req.code}\\deliveries`,
+        path: `${cfg.sync_root}\\${projectSlug}\\${code}\\deliveries`,
       });
     } catch (e: any) {
-      toast({ title: "打不开本地目录", description: String(e), tone: "error" });
+      if (isCurrent()) toast({ title: "打不开本地目录", description: String(e), tone: "error" });
     }
   };
 
@@ -144,16 +223,16 @@ export function ActionRailDispatch({ req, me, onChange }: Props) {
             接单人已经把活做完了。先下载/打开本地交付目录看一眼，再决定通过或打回。
           </p>
           <div className="mt-3 flex flex-wrap gap-2">
-            <Button variant="accent" leftIcon={<Check className="h-4 w-4" />} onClick={() => setAcceptOpen(true)}>
+            <Button variant="accent" leftIcon={<Check className="h-4 w-4" />} disabled={actionInFlight} onClick={() => setAcceptOpen(true)}>
               通过
             </Button>
-            <Button variant="secondary" leftIcon={<RotateCcw className="h-4 w-4" />} onClick={() => setReviseOpen(true)}>
+            <Button variant="secondary" leftIcon={<RotateCcw className="h-4 w-4" />} disabled={actionInFlight} onClick={() => setReviseOpen(true)}>
               打回返工
             </Button>
-            <Button variant="ghost" leftIcon={<Download className="h-4 w-4" />} loading={busy} onClick={downloadDelivery}>
+            <Button variant="ghost" leftIcon={<Download className="h-4 w-4" />} loading={actionInFlight} disabled={actionInFlight} onClick={downloadDelivery}>
               下载交付物
             </Button>
-            <Button variant="ghost" leftIcon={<FolderOpen className="h-4 w-4" />} onClick={openDeliveryFolder}>
+            <Button variant="ghost" leftIcon={<FolderOpen className="h-4 w-4" />} disabled={actionInFlight} onClick={openDeliveryFolder}>
               打开本地目录
             </Button>
           </div>
@@ -174,12 +253,22 @@ export function ActionRailDispatch({ req, me, onChange }: Props) {
             (after AI did its job). draft/clarifying → guide them to /clarify
             via TaskDetail's banner instead. */}
         {req.status === "summary_ready" && (
-          <Button variant="accent" leftIcon={<Rocket className="h-4 w-4" />} onClick={() => setSubmitOpen(true)}>
+          <Button
+            variant="accent"
+            leftIcon={<Rocket className="h-4 w-4" />}
+            disabled={busy || manualAttachmentBusy}
+            onClick={() => setSubmitOpen(true)}
+          >
             投递
           </Button>
         )}
         {(isDraft || isReady || isWorking) && (
-          <Button variant="secondary" leftIcon={<UserCog className="h-4 w-4" />} onClick={() => setAssigneesOpen(true)}>
+          <Button
+            variant="secondary"
+            leftIcon={<UserCog className="h-4 w-4" />}
+            disabled={actionInFlight}
+            onClick={() => { if (!actionBusyRef.current) setAssigneesOpen(true); }}
+          >
             {isReady ? "重新分派" : "改分派"}
           </Button>
         )}
@@ -207,6 +296,7 @@ export function ActionRailDispatch({ req, me, onChange }: Props) {
             variant="ghost"
             size="sm"
             leftIcon={<Trash2 className="h-3.5 w-3.5" />}
+            disabled={busy}
             onClick={deleteIt}
             className="text-error hover:bg-error-soft"
           >
@@ -252,34 +342,44 @@ export function ActionRailDispatch({ req, me, onChange }: Props) {
       )}
 
       {/* Modals */}
-      <Modal open={submitOpen} onClose={() => setSubmitOpen(false)} title="确认投递？">
+      <Modal open={submitOpen} onClose={closeSubmit} dismissOnBackdrop={!actionInFlight} title="确认投递？">
         <div className="space-y-3">
           <p className="text-body-sm text-ink-muted">
             投递后接单人会立刻收到通知。投递后你还能改截止 / 分派，但内容已经定型。
           </p>
+          {manualAttachmentBusy && (
+            <p className="text-caption text-warn">附件还在上传中，完成后再投递，避免漏文件。</p>
+          )}
           <div className="flex justify-end gap-2">
-            <Button variant="ghost" onClick={() => setSubmitOpen(false)}>取消</Button>
-            <Button variant="accent" loading={busy} leftIcon={<Send className="h-4 w-4" />} onClick={submit}>
+            <Button variant="ghost" disabled={actionInFlight} onClick={closeSubmit}>取消</Button>
+            <Button
+              variant="accent"
+              loading={actionInFlight}
+              disabled={actionInFlight || manualAttachmentBusy}
+              leftIcon={<Send className="h-4 w-4" />}
+              onClick={submit}
+            >
               确认投递
             </Button>
           </div>
         </div>
       </Modal>
 
-      <Modal open={assigneesOpen} onClose={() => setAssigneesOpen(false)} title="重新分派">
+      <Modal open={assigneesOpen} onClose={() => { if (!assigneesSaving) setAssigneesOpen(false); }} dismissOnBackdrop={!assigneesSaving} title="重新分派">
         <AssigneesEditor
           req={req}
-          onCancel={() => setAssigneesOpen(false)}
+          onCancel={() => { if (!assigneesSaving) setAssigneesOpen(false); }}
           onDone={() => { setAssigneesOpen(false); onChange(); }}
+          onBusyChange={setAssigneesSaving}
         />
       </Modal>
 
-      <Modal open={acceptOpen} onClose={() => setAcceptOpen(false)} title="验收通过">
-        <AcceptForm onCancel={() => setAcceptOpen(false)} onSubmit={acceptIt} busy={busy} />
+      <Modal open={acceptOpen} onClose={closeAccept} dismissOnBackdrop={!actionInFlight} title="验收通过">
+        <AcceptForm onCancel={closeAccept} onSubmit={acceptIt} busy={actionInFlight} />
       </Modal>
 
-      <Modal open={reviseOpen} onClose={() => setReviseOpen(false)} title="打回返工">
-        <ReviseForm onCancel={() => setReviseOpen(false)} onSubmit={reviseIt} busy={busy} />
+      <Modal open={reviseOpen} onClose={closeRevise} dismissOnBackdrop={!actionInFlight} title="打回返工">
+        <ReviseForm onCancel={closeRevise} onSubmit={reviseIt} busy={actionInFlight} />
       </Modal>
     </>
   );
@@ -289,10 +389,12 @@ function AssigneesEditor({
   req,
   onCancel,
   onDone,
+  onBusyChange,
 }: {
   req: Requirement;
   onCancel: () => void;
   onDone: () => void;
+  onBusyChange: (busy: boolean) => void;
 }) {
   const initLead = req.assignees?.find((a) => a.role === "lead")?.user_id ?? null;
   const initCollab = (req.assignees ?? [])
@@ -301,20 +403,55 @@ function AssigneesEditor({
   const [leadUserId, setLead] = useState<string | null>(initLead);
   const [collabIds, setCollab] = useState<string[]>(initCollab);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const actionTokenRef = useRef(0);
+  const reqIdRef = useRef(req.id);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      actionTokenRef.current++;
+      busyRef.current = false;
+      onBusyChange(false);
+    };
+  }, [onBusyChange]);
+
+  useEffect(() => {
+    reqIdRef.current = req.id;
+    actionTokenRef.current++;
+    busyRef.current = false;
+    setBusy(false);
+    onBusyChange(false);
+  }, [req.id, onBusyChange]);
 
   const save = async () => {
+    if (busyRef.current) return;
+    const actionReqId = req.id;
+    const token = ++actionTokenRef.current;
+    const isCurrent = () => mountedRef.current && reqIdRef.current === actionReqId && actionTokenRef.current === token;
+    busyRef.current = true;
     setBusy(true);
+    onBusyChange(true);
     try {
       await invoke("put_assignees", {
-        reqId: req.id,
+        reqId: actionReqId,
         leadUserId,
         collaboratorUserIds: collabIds,
       });
+      if (!isCurrent()) return;
       toast({ title: "已更新分派", tone: "success" });
       onDone();
     } catch (e: any) {
-      toast({ title: "更新失败", description: String(e), tone: "error" });
-    } finally { setBusy(false); }
+      if (isCurrent()) toast({ title: "更新失败", description: String(e), tone: "error" });
+    } finally {
+      if (isCurrent()) {
+        busyRef.current = false;
+        onBusyChange(false);
+        setBusy(false);
+      }
+    }
   };
 
   return (
@@ -323,10 +460,11 @@ function AssigneesEditor({
         leadUserId={leadUserId}
         collaboratorUserIds={collabIds}
         onChange={({ leadUserId: l, collaboratorUserIds: c }) => { setLead(l); setCollab(c); }}
+        disabled={busy}
       />
       <div className="flex justify-end gap-2">
-        <Button variant="ghost" onClick={onCancel}>取消</Button>
-        <Button variant="accent" loading={busy} onClick={save}>保存</Button>
+        <Button variant="ghost" disabled={busy} onClick={onCancel}>取消</Button>
+        <Button variant="accent" loading={busy} disabled={busy} onClick={save}>保存</Button>
       </div>
     </div>
   );
@@ -355,11 +493,12 @@ function AcceptForm({
           onChange={(e) => setNote(e.target.value)}
           rows={3}
           placeholder="比如：超出预期，文档写得很清楚"
+          disabled={busy}
         />
       </label>
       <div className="flex justify-end gap-2">
-        <Button variant="ghost" onClick={onCancel}>取消</Button>
-        <Button variant="accent" loading={busy} leftIcon={<Check className="h-4 w-4" />} onClick={() => onSubmit(note)}>
+        <Button variant="ghost" disabled={busy} onClick={onCancel}>取消</Button>
+        <Button variant="accent" loading={busy} disabled={busy} leftIcon={<Check className="h-4 w-4" />} onClick={() => onSubmit(note)}>
           确认通过
         </Button>
       </div>
@@ -391,16 +530,17 @@ function ReviseForm({
           rows={5}
           placeholder="比如：导出按钮位置不对，应该放在右上角；数据看板需要补全季度同比图表"
           autoFocus
+          disabled={busy}
         />
       </label>
       <div className="flex justify-end gap-2">
-        <Button variant="ghost" onClick={onCancel}>取消</Button>
+        <Button variant="ghost" disabled={busy} onClick={onCancel}>取消</Button>
         <Button
           variant="danger"
           loading={busy}
           leftIcon={<RotateCcw className="h-4 w-4" />}
           onClick={() => onSubmit(reason)}
-          disabled={!reason.trim()}
+          disabled={busy || !reason.trim()}
         >
           打回返工
         </Button>

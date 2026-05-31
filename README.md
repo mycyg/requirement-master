@@ -107,21 +107,21 @@ http://192.168.5.53:8080/p/<项目ID>/new
 
 **Windows**——两种方式随便挑：
 
-最省事：浏览器开 http://192.168.5.53:8080/ ，顶部下载横幅点 **Windows 客户端**，下到的是 NSIS 安装包（Rust/Tauri 真客户端，不是老 Python 托盘），双击装。
+浏览器开 http://192.168.5.53:8080/ ，顶部下载横幅点 **Windows 客户端**，下到的是 NSIS 安装包（Rust/Tauri 真客户端，不是老 Python 托盘），双击装。这个路径只装程序；第一次启动时填服务端 `192.168.5.53`、端口 `8080`。
 
-嫌点鼠标麻烦的，PowerShell 一行装（效果一样）：
+最省事的是 PowerShell 一行装：会下载同一个安装包，并预写服务器和默认工作目录。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -c "iwr -UseBasicParsing http://192.168.5.53:8080/client/install.ps1 | iex"
 ```
 
-装完在开始菜单和桌面都有「需求管理大师」快捷方式，服务器配置自动写好，托盘常驻。
+装完在开始菜单和桌面都有「需求管理大师」快捷方式；PowerShell 安装路径会把服务器配置自动写好，托盘常驻。
 - 第一次打开被 SmartScreen 拦很正常（未签名内网包）：点「更多信息 → 仍要运行」。
 - 托盘里找不到图标？先点开右下角那个隐藏小箭头——它不是没上班，是 Windows 把它藏起来摸鱼了。
 
 **macOS 原生包**——已经发布了，直接去 Web 顶部那条下载横幅点 **macOS 客户端** 就行。Windows 老哥点 Windows，Mac 老哥点 macOS，别再把 `.exe` 硬塞进 Mac 里念经了。
 
-> macOS 包是 **Universal**（Apple Silicon + Intel 通吃），在 GitHub Actions 的 macOS runner 上交叉编译（Windows 本地搓不出来，苹果工具链非得在 Mac 上跑）。最新一版见 Release [`client-macos-v0.3.1`](https://github.com/mycyg/requirement-master/releases/tag/client-macos-v0.3.1)。
+> macOS 包是 **Universal**（Apple Silicon + Intel 通吃），在 GitHub Actions 的 macOS runner 上交叉编译（Windows 本地搓不出来，苹果工具链非得在 Mac 上跑）。当前下载横幅默认指向 Release [`client-macos-v0.3.3`](https://github.com/mycyg/requirement-master/releases/tag/client-macos-v0.3.3)。
 > ⚠️ 这是**未签名测试包**，第一次打开会被 Gatekeeper 拦，内网测试**右键 → 打开**就过。想双击丝滑打开，得花钱买 Apple 开发者证书签名 + 公证。苹果税，懂的都懂。
 
 **Linux / macOS 辅助脚本**：
@@ -166,21 +166,27 @@ npm run dev --workspace=client-tauri -- --host 127.0.0.1 --port 5174
 # 后端 smoke（不用 LLM，临时 SQLite 跑完整工作流）
 python scripts\smoke_workflow.py
 
-# 全量构建（shared + web + 客户端 webview，含 tsc 类型检查）
+# Web 构建（shared + 浏览器端，含 tsc 类型检查）
 npm run build
 
-# Web 端到端（自带临时后端）
-cd web; npx playwright test --project=chromium
+# 客户端 webview 构建（Vite/React）
+npm run build --workspace=client-tauri
 
-# 动了 Rust 客户端才需要
-cargo check --manifest-path client-tauri\src-tauri\Cargo.toml
+# Web 端到端（自带临时后端）
+npm run e2e --workspace=web -- --project=chromium
+
+# 只改 Rust 源码时至少跑 cargo check
+cargo check --manifest-path client-tauri\src-tauri\Cargo.toml --locked
+
+# 发布 Windows 客户端安装包前必须重建；client-tauri/** 或 shared/src/** 变更都会让安装包过期
 npm run tauri:build --workspace=client-tauri
 ```
 
 macOS Universal 包（在 CI 的 macOS runner 上跑）：
 
 ```bash
-npm run tauri:build --workspace=client-tauri -- \
+cd client-tauri
+python ../scripts/tauri_build_and_stamp.py \
   --bundles dmg,app \
   --target universal-apple-darwin \
   --no-sign
@@ -190,9 +196,13 @@ npm run tauri:build --workspace=client-tauri -- \
 
 ```powershell
 npm run build
-python scripts\deploy.py        # 后端 app/ + 重启 yqgl-web
+npm run build --workspace=client-tauri
+# scripts\deploy.py 的强制前置条件：必须先生成 fresh Windows 安装包和 sidecar
+npm run tauri:build --workspace=client-tauri
+# 找不到 fresh installer 时 deploy.py 会在连接远端前硬失败，避免用户下载到 stale 客户端
+python scripts\deploy.py        # 先备份 /srv/yqgl/data，再上传 app/client + 重启 yqgl-web
 python scripts\deploy_web.py    # web/dist 原子切换，没有 404 窗口
-curl http://192.168.5.53:8080/api/health
+curl -f http://192.168.5.53:8080/api/health
 ```
 
 远端三个服务都应该是 active + enabled：
@@ -209,7 +219,7 @@ curl http://192.168.5.53:8080/api/health
 app/                  FastAPI 后端：模型、路由、权限、业务服务
 web/                  浏览器派活/管理端（React + TS 严格模式）
 client-tauri/         Rust + Tauri v2 毛玻璃本地端（src-tauri 是 Rust，web-src 是它的 webview）
-client/               一行安装、启动脚本、旧托盘兼容
+client/               一行安装脚本；Rust/Tauri 安装器由 deploy.py 镜像到 /downloads
 shared/               双端共享的 UI / 类型 / API client
 scripts/              部署、smoke、E2E、安装验证
 systemd/              yqgl-web / yqgl-asr / yqgl-tts 服务文件

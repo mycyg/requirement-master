@@ -64,7 +64,7 @@ export function CommandMenu({ open, onClose, items, placeholder = "搜索命令�
       } else if (e.key === "ArrowUp") {
         setIdx((i) => Math.max(0, i - 1));
         e.preventDefault();
-      } else if (e.key === "Enter") {
+      } else if (e.key === "Enter" && !e.isComposing) {
         const it = flat[idx];
         if (it) {
           it.onSelect();
@@ -78,7 +78,7 @@ export function CommandMenu({ open, onClose, items, placeholder = "搜索命令�
   }, [open, flat, idx, onClose]);
 
   return (
-    <Modal open={open} onClose={onClose} size="lg" className="!p-0">
+    <Modal open={open} onClose={onClose} size="lg" className="command-menu-panel !p-0 overflow-hidden">
       <div className="border-b border-line">
         <input
           autoFocus

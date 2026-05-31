@@ -17,7 +17,13 @@ router = APIRouter(prefix="/api/voice", tags=["voice"])
 # bytes object before forwarding to ASR, so the cap must be enforced on read
 # (every other upload path — meetings/attachments/delivery/drive — already
 # bounds its input; this was the lone exception).
-VOICE_MAX_BYTES = 25 * 1024 * 1024  # 25 MB ≈ many minutes of opus/webm
+VOICE_MAX_BYTES = settings.voice_max_bytes
+
+
+def _voice_max_label() -> str:
+    if VOICE_MAX_BYTES % (1024 * 1024) == 0:
+        return f"{VOICE_MAX_BYTES // (1024 * 1024)} MB"
+    return f"{VOICE_MAX_BYTES} bytes"
 
 
 # ---------- ASR ----------
@@ -32,7 +38,7 @@ async def transcribe(audio: UploadFile = File(...), _: User = Depends(current_us
             break
         total += len(chunk)
         if total > VOICE_MAX_BYTES:
-            raise HTTPException(status_code=413, detail="audio too large (max 25 MB)")
+            raise HTTPException(status_code=413, detail=f"audio too large (max {_voice_max_label()})")
         chunks.append(chunk)
     audio_bytes = b"".join(chunks)
     if not audio_bytes:
@@ -45,7 +51,10 @@ async def transcribe(audio: UploadFile = File(...), _: User = Depends(current_us
         raise HTTPException(status_code=503, detail=f"ASR upstream error: {e}") from e
     if r.status_code != 200:
         raise HTTPException(status_code=502, detail=f"ASR returned {r.status_code}: {r.text[:300]}")
-    data = r.json()
+    try:
+        data = r.json()
+    except ValueError as e:
+        raise HTTPException(status_code=502, detail="ASR returned non-JSON response") from e
     return {"text": data.get("text", ""), "language": data.get("language"), "ms": data.get("ms")}
 
 

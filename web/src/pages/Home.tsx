@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { AlertCircle, Archive, ArrowRight, FolderOpen, Plus, RotateCcw, Trash2, UserRound, X } from "lucide-react";
 import { api } from "@/lib/api";
@@ -12,42 +12,112 @@ export function Home() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [state, setState] = useState<ProjectState>("active");
   const [creating, setCreating] = useState(false);
+  const [creatingBusy, setCreatingBusy] = useState(false);
   const [name, setName] = useState("");
   const [slug, setSlug] = useState("");
   const [err, setErr] = useState<string | null>(null);
   const [action, setAction] = useState<{ project: Project; type: ProjectAction } | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [actionErr, setActionErr] = useState<string | null>(null);
+  const stateRef = useRef<ProjectState>("active");
+  const refreshTokenRef = useRef(0);
+  const actionSeqRef = useRef(0);
+  const creatingBusyRef = useRef(false);
+  const actionBusyRef = useRef(false);
 
-  const refresh = () => api.listProjects(state).then(setProjects).catch((e) => setErr(String(e)));
-  useEffect(() => { refresh(); }, [state]);
+  const projectMatchesState = (project: Project, targetState: ProjectState) => {
+    if (targetState === "active") return !project.archived && !project.deleted_at;
+    if (targetState === "archived") return project.archived && !project.deleted_at;
+    return !!project.deleted_at;
+  };
+
+  const refresh = async (targetState = state) => {
+    const token = ++refreshTokenRef.current;
+    try {
+      const nextProjects = await api.listProjects(targetState);
+      if (token !== refreshTokenRef.current || stateRef.current !== targetState) return;
+      setProjects(nextProjects);
+      setErr(null);
+    } catch (e: any) {
+      if (token !== refreshTokenRef.current || stateRef.current !== targetState) return;
+      setErr(String(e));
+    }
+  };
+
+  const resetStateView = (targetState: ProjectState) => {
+    stateRef.current = targetState;
+    refreshTokenRef.current++;
+    actionSeqRef.current++;
+    setProjects([]);
+    setAction(null);
+    setActionBusy(false);
+    setActionErr(null);
+    actionBusyRef.current = false;
+    setErr(null);
+  };
+
+  useEffect(() => {
+    resetStateView(state);
+    refresh(state);
+    /* eslint-disable-next-line */
+  }, [state]);
 
   const submit = async () => {
+    if (creatingBusyRef.current) return;
+    creatingBusyRef.current = true;
     setErr(null);
+    setCreatingBusy(true);
     try {
       await api.createProject({ name: name.trim(), slug: slug.trim() });
       setName(""); setSlug(""); setCreating(false);
       refresh();
     } catch (e: any) {
       setErr(String(e));
+    } finally {
+      creatingBusyRef.current = false;
+      setCreatingBusy(false);
     }
   };
 
   const runProjectAction = async () => {
-    if (!action) return;
+    if (!action || actionBusyRef.current) return;
+    const target = action;
+    const targetState = stateRef.current;
+    const seq = ++actionSeqRef.current;
+    const isCurrentAction = () =>
+      actionSeqRef.current === seq &&
+      stateRef.current === targetState &&
+      projectMatchesState(target.project, targetState);
+    if (!isCurrentAction()) return;
+    actionBusyRef.current = true;
     setActionBusy(true);
     setActionErr(null);
     try {
-      if (action.type === "archive") await api.archiveProject(action.project.id);
-      if (action.type === "delete") await api.deleteProject(action.project.id);
-      if (action.type === "restore") await api.restoreProject(action.project.id);
+      if (target.type === "archive") await api.archiveProject(target.project.id);
+      if (target.type === "delete") await api.deleteProject(target.project.id);
+      if (target.type === "restore") await api.restoreProject(target.project.id);
+      if (!isCurrentAction()) return;
       setAction(null);
-      await refresh();
+      await refresh(targetState);
     } catch (e: any) {
-      setActionErr(String(e));
+      if (isCurrentAction()) setActionErr(String(e));
     } finally {
-      setActionBusy(false);
+      actionBusyRef.current = false;
+      if (isCurrentAction()) setActionBusy(false);
     }
+  };
+
+  const selectState = (targetState: ProjectState) => {
+    if (actionBusyRef.current) return;
+    if (targetState === stateRef.current) return;
+    resetStateView(targetState);
+    setState(targetState);
+  };
+
+  const openProjectAction = (project: Project, type: ProjectAction) => {
+    if (!projectMatchesState(project, stateRef.current)) return;
+    setAction({ project, type });
+    setActionErr(null);
   };
 
   const stateTabs: { key: ProjectState; label: string }[] = [
@@ -80,12 +150,14 @@ export function Home() {
           <div className="grid gap-3 sm:grid-cols-2">
             <input
               className="field"
+              aria-label="项目名"
               placeholder="项目名（可中文）"
               value={name}
               onChange={(e) => setName(e.target.value)}
             />
             <input
               className="field font-mono"
+              aria-label="项目 slug"
               placeholder="slug (a-z0-9-_，用于路径/编号前缀)"
               value={slug}
               onChange={(e) => setSlug(e.target.value.toLowerCase())}
@@ -99,10 +171,10 @@ export function Home() {
           )}
           <button
             className="button-primary mt-4"
-            disabled={!name.trim() || !slug.trim()}
+            disabled={creatingBusy || !name.trim() || !slug.trim()}
             onClick={submit}
           >
-            创建
+            {creatingBusy ? "创建中..." : "创建"}
           </button>
         </div>
       )}
@@ -119,7 +191,7 @@ export function Home() {
           <button
             key={tab.key}
             className={`button-secondary min-h-9 px-3 py-1.5 text-xs ${state === tab.key ? "border-stone-950 bg-stone-950 text-[#fffdf8]" : ""}`}
-            onClick={() => setState(tab.key)}
+            onClick={() => selectState(tab.key)}
           >
             {tab.label}
           </button>
@@ -182,19 +254,19 @@ export function Home() {
                 </Link>
               )}
               {!p.archived && !p.deleted_at && (
-                <button className="button-secondary w-full sm:w-auto" onClick={() => setAction({ project: p, type: "archive" })}>
+                <button className="button-secondary w-full sm:w-auto" onClick={() => openProjectAction(p, "archive")}>
                   <Archive className="h-4 w-4" aria-hidden="true" />
                   归档
                 </button>
               )}
               {(p.archived || p.deleted_at) && (
-                <button className="button-primary w-full sm:w-auto" onClick={() => setAction({ project: p, type: "restore" })}>
+                <button className="button-primary w-full sm:w-auto" onClick={() => openProjectAction(p, "restore")}>
                   <RotateCcw className="h-4 w-4" aria-hidden="true" />
                   恢复
                 </button>
               )}
               {!p.deleted_at && (
-                <button className="button-danger w-full sm:w-auto" onClick={() => setAction({ project: p, type: "delete" })}>
+                <button className="button-danger w-full sm:w-auto" onClick={() => openProjectAction(p, "delete")}>
                   <Trash2 className="h-4 w-4" aria-hidden="true" />
                   删除
                 </button>
@@ -209,7 +281,7 @@ export function Home() {
           action={action.type}
           busy={actionBusy}
           error={actionErr}
-          onCancel={() => setAction(null)}
+          onCancel={() => { if (!actionBusyRef.current) setAction(null); }}
           onConfirm={runProjectAction}
         />
       )}

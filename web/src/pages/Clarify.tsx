@@ -64,42 +64,98 @@ export function Clarify() {
   const [manageErr, setManageErr] = useState<string | null>(null);
   const [loadedReqId, setLoadedReqId] = useState<string | null>(null);
   const [loadErr, setLoadErr] = useState<string | null>(null);
+  const [streamActionBusy, setStreamActionBusy] = useState(false);
   const autoStartedRef = useRef<string | null>(null);
+  const streamActionBusyRef = useRef(false);
+  const manageBusyRef = useRef(false);
+  const reqIdRef = useRef(reqId || "");
+  const mountedRef = useRef(true);
+  const streamActionTokenRef = useRef(0);
+  const manageActionTokenRef = useRef(0);
   // Monotonic token: refresh runs on [reqId] change AND on every stream `done`.
   // A slow earlier load (or a different reqId after navigation) must not
   // overwrite a newer one's req/history/attachments.
   const refreshTokenRef = useRef(0);
   const stream = useChatStream(reqId || "");
 
+  const isCurrentReq = (targetReqId: string) => mountedRef.current && reqIdRef.current === targetReqId;
+
+  const beginStreamAction = (targetReqId: string) => {
+    const token = ++streamActionTokenRef.current;
+    streamActionBusyRef.current = true;
+    setStreamActionBusy(true);
+    return () => isCurrentReq(targetReqId) && streamActionTokenRef.current === token;
+  };
+
+  const finishStreamAction = (isCurrent: () => boolean) => {
+    if (!isCurrent()) return;
+    streamActionBusyRef.current = false;
+    setStreamActionBusy(false);
+  };
+
   const refresh = async () => {
-    if (!reqId) return;
+    const targetReqId = reqId;
+    if (!targetReqId) return;
     const token = ++refreshTokenRef.current;
-    setLoadedReqId(null);
     setLoadErr(null);
     try {
       const [nextReq, nextAttachments, nextHistory] = await Promise.all([
-        api.getRequirement(reqId),
-        api.listAttachments(reqId),
-        api.listChatMessages(reqId),
+        api.getRequirement(targetReqId),
+        api.listAttachments(targetReqId),
+        api.listChatMessages(targetReqId),
       ]);
-      if (token !== refreshTokenRef.current) return;
+      if (token !== refreshTokenRef.current || !isCurrentReq(targetReqId)) return;
       setReq(nextReq);
       setAttachments(nextAttachments);
       setHistory(nextHistory);
-      setLoadedReqId(reqId);
+      setLoadedReqId(targetReqId);
     } catch (e: any) {
       // Without this, a 401 / 404 left loadedReqId null forever and the
       // page stuck at "加载中…" with no escape.
-      if (token !== refreshTokenRef.current) return;
+      if (token !== refreshTokenRef.current || !isCurrentReq(targetReqId)) return;
       setLoadErr(String(e));
     }
   };
 
-  useEffect(() => { refresh(); /* eslint-disable-next-line */ }, [reqId]);
   useEffect(() => {
-    api.me().then(setMe).catch(() => setMe(null));
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      refreshTokenRef.current++;
+      streamActionTokenRef.current++;
+      manageActionTokenRef.current++;
+      streamActionBusyRef.current = false;
+      manageBusyRef.current = false;
+    };
   }, []);
-  useEffect(() => { autoStartedRef.current = null; }, [reqId]);
+
+  useEffect(() => {
+    api.me()
+      .then((nextMe) => { if (mountedRef.current) setMe(nextMe); })
+      .catch(() => { if (mountedRef.current) setMe(null); });
+  }, []);
+  useEffect(() => {
+    reqIdRef.current = reqId || "";
+    refreshTokenRef.current++;
+    streamActionTokenRef.current++;
+    manageActionTokenRef.current++;
+    autoStartedRef.current = null;
+    streamActionBusyRef.current = false;
+    manageBusyRef.current = false;
+    setReq(null);
+    setAttachments([]);
+    setHistory([]);
+    setLoadedReqId(null);
+    setLoadErr(null);
+    setStreamActionBusy(false);
+    setManageBusy(false);
+    setManageErr(null);
+    setManageOpen(false);
+    setManageLeadUserId(null);
+    setManageCollaboratorUserIds([]);
+    refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reqId]);
 
   // when a stream completes with a `done` event we want to refresh
   useEffect(() => {
@@ -112,8 +168,11 @@ export function Clarify() {
     if (loadedReqId !== req.id) return;
     if (history.length === 0 && (req.status === "draft" || req.status === "clarifying")) {
       if (autoStartedRef.current === req.id) return;
+      if (streamActionBusyRef.current) return;
       autoStartedRef.current = req.id;
-      stream.run({ force_summarize: false });
+      const isCurrent = beginStreamAction(req.id);
+      stream.run({ force_summarize: false })
+        .finally(() => finishStreamAction(isCurrent));
     }
   }, [req, loadedReqId, history.length, stream.running, stream.parsed]);
 
@@ -127,7 +186,9 @@ export function Clarify() {
       </div>
     </main>
   );
-  if (!reqId || !req) return <main className="narrow-container text-stone-500">加载中…</main>;
+  if (!reqId || !req || req.id !== reqId || loadedReqId !== reqId) {
+    return <main className="narrow-container text-stone-500">加载中…</main>;
+  }
 
   const latestHistoryMsg = history[history.length - 1];
   const latestHistoryParsed = parsedFromHistory(latestHistoryMsg);
@@ -156,27 +217,58 @@ export function Clarify() {
   };
 
   const saveAssignees = async () => {
-    if (!reqId) return;
+    const targetReqId = req.id;
+    if (!targetReqId || !isCurrentReq(targetReqId) || manageBusyRef.current) return;
+    manageBusyRef.current = true;
+    const token = ++manageActionTokenRef.current;
+    const isCurrent = () => isCurrentReq(targetReqId) && manageActionTokenRef.current === token;
     setManageBusy(true);
     setManageErr(null);
     try {
-      await api.updateAssignees(reqId, {
+      await api.updateAssignees(targetReqId, {
         lead_user_id: manageLeadUserId,
         collaborator_user_ids: manageCollaboratorUserIds,
       });
+      if (!isCurrent()) return;
       setManageOpen(false);
       await refresh();
     } catch (e: any) {
-      setManageErr(String(e));
+      if (isCurrent()) setManageErr(String(e));
     } finally {
-      setManageBusy(false);
+      if (isCurrent()) {
+        manageBusyRef.current = false;
+        setManageBusy(false);
+      }
     }
   };
 
   const answer = async (body: { selected_option_key?: string; other_text?: string; text?: string }) => {
-    await api.postAnswer(reqId, body);
-    stream.reset();
-    await stream.run({ force_summarize: false });
+    const targetReqId = req.id;
+    if (!targetReqId || !isCurrentReq(targetReqId) || streamActionBusyRef.current) return;
+    const isCurrent = beginStreamAction(targetReqId);
+    try {
+      await api.postAnswer(targetReqId, body);
+      if (!isCurrent()) return;
+      stream.reset();
+      if (!isCurrent()) return;
+      await stream.run({ force_summarize: false });
+    } finally {
+      finishStreamAction(isCurrent);
+    }
+  };
+
+  const forceSummarize = async () => {
+    const targetReqId = req.id;
+    if (!targetReqId || !isCurrentReq(targetReqId) || streamActionBusyRef.current || stream.running) return;
+    const isCurrent = beginStreamAction(targetReqId);
+    try {
+      if (!isCurrent()) return;
+      stream.reset();
+      if (!isCurrent()) return;
+      await stream.run({ force_summarize: true });
+    } finally {
+      finishStreamAction(isCurrent);
+    }
   };
 
   return (
@@ -270,8 +362,8 @@ export function Clarify() {
         {!isFinal && canRequestSummary && (
           <button
             className="button-accent w-full"
-            disabled={stream.running}
-            onClick={() => { stream.reset(); stream.run({ force_summarize: true }); }}
+            disabled={stream.running || streamActionBusy}
+            onClick={forceSummarize}
           >
             <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
             够了，给我总结
@@ -300,20 +392,27 @@ export function Clarify() {
                 parsed={activeParsed}
                 dueAt={req.due_at}
                 onSchedule={async (dueAt) => {
-                  await api.updateRequirementSchedule(reqId, {
+                  const targetReqId = req.id;
+                  if (!targetReqId || !isCurrentReq(targetReqId)) return;
+                  await api.updateRequirementSchedule(targetReqId, {
                     start_at: req.start_at,
                     due_at: dueAt,
                   });
+                  if (!isCurrentReq(targetReqId)) return;
                   await refresh();
                 }}
                 onDeliver={async ({ tryAi }) => {
+                  const targetReqId = req.id;
+                  if (!targetReqId || !isCurrentReq(targetReqId)) return;
                   if (tryAi) {
-                    await api.autoProcess(reqId);
+                    await api.autoProcess(targetReqId);
                   } else {
-                    await api.submitRequirement(reqId);
+                    await api.submitRequirement(targetReqId);
                   }
-                  nav(`/r/${reqId}`);
+                  if (!isCurrentReq(targetReqId)) return;
+                  nav(`/r/${targetReqId}`);
                 }}
+                isCurrent={() => reqId ? isCurrentReq(reqId) : false}
               />
             : <QuestionCard key={parsedKey(activeParsed)} parsed={activeParsed} onAnswer={answer} />
         )}
@@ -511,16 +610,38 @@ function SummaryCard({
   dueAt,
   onSchedule,
   onDeliver,
+  isCurrent,
 }: {
   parsed: AgentParsed;
   dueAt?: string | null;
   onSchedule: (dueAt: string) => Promise<void>;
   onDeliver: (o: { tryAi: boolean }) => Promise<void>;
+  isCurrent: () => boolean;
 }) {
   const [tryAi, setTryAi] = useState<boolean | null>(null);
   const [ddl, setDdl] = useState(toLocalInput(dueAt));
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const actionTokenRef = useRef(0);
+  const actionBusyRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      actionTokenRef.current++;
+      actionBusyRef.current = false;
+    };
+  }, []);
+
+  const beginAction = () => {
+    if (actionBusyRef.current) return null;
+    actionBusyRef.current = true;
+    const token = ++actionTokenRef.current;
+    return () => mountedRef.current && actionTokenRef.current === token && isCurrent();
+  };
+
   if (parsed.action !== "summarize") return null;
   const p = parsed.payload;
   const recommended = !!p.ai_doable;
@@ -588,19 +709,25 @@ function SummaryCard({
           }`}
           disabled={busy}
           onClick={async () => {
+            const stillCurrent = beginAction();
+            if (!stillCurrent) return;
             setBusy(true);
             setErr(null);
             try {
               if (!ddl) {
-                setErr("请先填截止时间。");
+                if (stillCurrent()) setErr("请先填截止时间。");
                 return;
               }
               await onSchedule(new Date(ddl).toISOString());
+              if (!stillCurrent()) return;
               await onDeliver({ tryAi: finalTryAi });
             } catch (e: any) {
-              setErr(String(e));
+              if (stillCurrent()) setErr(String(e));
             } finally {
-              setBusy(false);
+              if (stillCurrent()) {
+                actionBusyRef.current = false;
+                setBusy(false);
+              }
             }
           }}
         >

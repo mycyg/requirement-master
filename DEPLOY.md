@@ -7,7 +7,7 @@ D:\需求管理大师\               # 本地工作目录
 ├── app/                       # FastAPI 主应用源码
 ├── asr_service/               # Qwen3-ASR 独立服务源码
 ├── tts_service/               # CosyVoice 独立服务源码
-├── client/                    # Windows 托盘客户端 (Python+pystray)
+├── client/                    # 一行安装脚本（Rust/Tauri 客户端；旧 Python 托盘已迁移）
 ├── web/                       # Vite + React 前端
 ├── systemd/                   # 三个 systemd unit 文件
 ├── scripts/                   # 部署/运维脚本（paramiko 操作 192.168.5.53）
@@ -15,7 +15,7 @@ D:\需求管理大师\               # 本地工作目录
 │   ├── provision.py           # 一次性引导服务器
 │   ├── provision_asr.py       # 装/重装 ASR 服务
 │   ├── provision_tts.py       # 装/重装 TTS 服务
-│   ├── deploy.py              # 推 app/ 代码 + 重启 web
+│   ├── deploy.py              # 推 app/client/downloads + 备份数据 + 重启 web
 │   ├── deploy_web.py          # 安全发布 web/dist 静态资源（无需重启 web）
 │   ├── restart_all.py         # 重启三服务并 health 检查
 │   ├── verify_systemd.py      # 查三个 unit 的 enable/active 状态
@@ -30,7 +30,10 @@ D:\需求管理大师\               # 本地工作目录
 ├── venv/       ← Python 3.12 venv (主 app 用)
 ├── asr_service/        ← asr_service 代码
 ├── tts_service/        ← tts_service 代码
-├── web/dist/   ← scripts/deploy_web.py 推的前端构建产物
+├── web/
+│   ├── dist -> releases/dist-...  ← 当前线上前端构建产物 symlink
+│   └── releases/                  ← deploy_web.py 保留最近发布版本
+├── downloads/  ← Windows Tauri/NSIS 安装包（/downloads/yqgl-client-setup.exe）
 └── data/
     ├── yqgl.db          # SQLite
     ├── uploads/         # 提需求方上传的附件
@@ -61,8 +64,12 @@ python scripts/provision_asr.py
 python scripts/provision_tts.py
 
 # 5. 主 app 代码 + 前端构建
-python scripts/deploy.py --env  # 首次部署必须同步 app/.env
-cd web && npm install && npm run build && cd ..
+npm ci
+npm run build                   # shared + 浏览器 Web
+npm run build --workspace=client-tauri  # 客户端 webview
+# scripts/deploy.py 的强制前置条件：先在 Windows + ASCII 路径构建 fresh NSIS 安装包和 sidecar
+npm run tauri:build --workspace=client-tauri
+python scripts/deploy.py --env  # 首次部署必须同步 app/.env；会备份 data、同步 app/client/downloads 并重启后端
 python scripts/deploy_web.py    # 安全发布 web/dist
 
 # 6. 校验
@@ -77,14 +84,15 @@ python scripts/verify_systemd.py
 
 | 改动类型 | 命令 |
 |---|---|
-| 改了 `app/` 后端 | `python scripts/deploy.py` |
-| 改了 `web/` 前端 | `cd web && npm run build && cd .. && python scripts/deploy_web.py` |
+| 改了 `app/` 后端 / `client/` 安装脚本 / 本地 installer | `python scripts/deploy.py`（会先备份 `/srv/yqgl/data`；找不到 fresh installer 会硬失败，避免发布 stale 客户端） |
+| 改了 `web/` 前端 | `npm run build && python scripts/deploy_web.py` |
+| 改了 `client-tauri/**` 或 `shared/src/**`（客户端 WebView/共享 UI） | `npm run build --workspace=client-tauri`；发布 `/downloads/yqgl-client-setup.exe` 前必须继续跑 `npm run tauri:build --workspace=client-tauri` 生成 fresh installer，再跑 `python scripts/deploy.py` |
 | 改了 `asr_service/` | `python scripts/provision_asr.py` |
 | 改了 `tts_service/` | `python scripts/provision_tts.py` |
 | 改了 `.env` | `python scripts/deploy.py --env` |
-| 改了 systemd unit | 对应 provision 脚本里有 daemon-reload + restart |
+| 改了 systemd unit | 跑对应 provision 脚本做 `daemon-reload`/`enable`，再跑 `python scripts/restart_all.py` 重启并检查 |
 
-每次部署完，脚本末尾会 curl `/api/health` 自检；`deploy_web.py` 只换静态文件，不重启 web。
+每次部署前，`deploy.py` 会把远端 `/srv/yqgl/data` 打成 `/srv/yqgl/backups/data-<timestamp>.tgz`；部署完脚本末尾会用 `curl -f` 打 `/api/health` 自检。`deploy_web.py` 只换静态文件，不重启 web。
 
 > ⚠️ **`yqgl-web` 必须单 worker（`--workers 1`）**。SSE 推送总线、在线状态表、AI 澄清并发槽、后台任务去重都是**进程内单例**；开第二个 worker 会脑裂——worker A 发的 SSE 事件到不了连在 worker B 的客户端（静默，无报错），在线/去重也各算各的。要横向扩容必须先上共享 broker（Redis pub/sub）再加 worker。
 
@@ -92,7 +100,15 @@ python scripts/verify_systemd.py
 
 ## 四、客户端
 
-团队成员推荐使用一行安装命令。Windows 会创建 `YQGL Workbench` 桌面快捷方式和开机启动项；Linux/macOS 会生成桌面入口或 `launch.sh`。
+团队成员推荐使用一行安装命令。Windows 版本会下载 `/downloads/yqgl-client-setup.exe` 并运行 Tauri/NSIS 安装器；这个文件由 `scripts/deploy.py` 优先从本地 `client-tauri/src-tauri/target/release/bundle/nsis/` 的 fresh installer 镜像到 `/srv/yqgl/downloads/`。Linux/macOS 脚本保留为轻量辅助启动方式。
+
+注意：`npm run build --workspace=client-tauri` 只更新 WebView 静态资源，不会生成新的 Windows 安装包；`client-tauri/**` 或 `shared/src/**` 变更后，发布给团队安装前必须跑 Tauri 打包。`npm run tauri:build --workspace=client-tauri` 会在安装包旁写入 source hash sidecar，`scripts/deploy.py` 只会上传 sidecar 与当前源码匹配的 fresh installer。
+
+部署后可以跑下载链路 smoke：
+
+```powershell
+$env:YQGL_SMOKE_CLIENT_BASE="http://192.168.5.53:8080"; powershell -ExecutionPolicy Bypass -File scripts\smoke_client_install.ps1
+```
 
 ```powershell
 powershell -ExecutionPolicy Bypass -c "iwr -UseBasicParsing http://192.168.5.53:8080/client/install.ps1 | iex"
@@ -108,18 +124,20 @@ curl -fsSL http://192.168.5.53:8080/client/install.sh | bash
 npm run dev --workspace=client-tauri -- --host 127.0.0.1 --port 5174
 ```
 
-首次启动弹窗：
-- 服务端 IP：默认 `192.168.5.53`
-- 端口：默认 `8080`
+一行 PowerShell 安装会预写 `%APPDATA%\yqgl\config.json`：`server_url=http://192.168.5.53:8080`，并把工作目录设为 `D:\工作需求`。如果是从网页横幅直接下载 `.exe` 双击安装，安装器只负责装程序，不写团队服务端；首次启动时按弹窗填写：
+- 服务端 IP：`192.168.5.53`
+- 端口：`8080`
 - 请求地址：由 IP + 端口自动生成；团队内网统一使用 `192.168.5.53:8080`
 - 昵称：你自己
 - 项目保存位置：默认 `D:\工作需求`；需求文件会落到 `项目保存位置\<project>\<code>\`
 
 确认后开始托盘运行：右下角托盘图标常驻。右键菜单：
-- 打开本地工作台
-- 打开项目保存位置
-- 立即同步所有就绪需求
-- 完成任务并上传…（弹列表选需求，然后打包+分片上传）
+- 打开主窗口 / 需求大厅 / 待办收件箱
+- 立即拉新需求
+- 打开项目网盘后按项目同步
+- 完成并交付…（从需求详情页进入）
+- 接单状态：空闲 / 忙碌 / 自定义
+- 网盘同步：关 / 仅下载
 - 暂停/恢复同步
 - 设置…
 - 退出
@@ -189,7 +207,7 @@ type %APPDATA%\yqgl\client.log
 ## 七、配置 / 凭据
 
 - 服务端 `.env`：`/srv/yqgl/app/.env`（含 LLM API key、cookie secret 等）
-- 客户端配置：`%APPDATA%\yqgl\config.json`（含 `server_ip / server_port / server_url / project_save_root` 和签名 cookie；删了就重新走首次配置）
+- 客户端配置：`%APPDATA%\yqgl\config.json`（含 `server_ip / server_port / server_url / sync_root / drive_sync_root / client_token`；删了就重新走首次配置）
 - LLM 接口：DeepSeek Anthropic 兼容 `https://api.deepseek.com/anthropic`，model `deepseek-v4-pro` (主) / `deepseek-v4-flash` (快)
 - ASR：Qwen3-ASR-1.7B，常驻显存 ~5GB
 - TTS：Fun-CosyVoice3-0.5B，常驻显存 ~3GB（3 音色 male/yujie/xiaoguang）

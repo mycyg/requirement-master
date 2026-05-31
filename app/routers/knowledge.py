@@ -128,6 +128,9 @@ async def _process_knowledge_ask(run_id: str, job_id: str, user_id: str) -> None
         row.trace_json = json.dumps(trace, ensure_ascii=False)
         row.status = "succeeded"
         update_job(db, job, status="succeeded", progress_percent=100, message="知识库问答已完成", result_ref=row.id)
+        target_url = f"/knowledge?run_id={row.id}"
+        if row.project_id:
+            target_url = f"{target_url}&project_id={row.project_id}"
         note = create_notification(
             db,
             user,
@@ -135,7 +138,7 @@ async def _process_knowledge_ask(run_id: str, job_id: str, user_id: str) -> None
             title="知识库回答好了",
             body=row.question[:200],
             severity="normal",
-            target_url=f"/knowledge?run_id={row.id}",
+            target_url=target_url,
             project_id=row.project_id,
             dedupe_key=f"knowledge:{row.id}",
         )

@@ -62,10 +62,16 @@ pub fn spawn(app: AppHandle, state: ConfigState) -> oneshot::Sender<()> {
 /// Connects to `path` and forwards SSE events as Tauri push-event emits.
 /// `emit_connection_status` controls whether sse-status events fire (only
 /// the global stream does, so we don't double-flash the title bar dot).
-async fn run_stream(app: &AppHandle, state: &ConfigState, path: &str, emit_connection_status: bool) {
+async fn run_stream(
+    app: &AppHandle,
+    state: &ConfigState,
+    path: &str,
+    emit_connection_status: bool,
+) {
     let mut backoff_ms: u64 = 1000;
     loop {
-        let url = http::url(state, path);
+        let stream_key = stream_config_key(state);
+        let url = http::url_from_base(&stream_key.base_url, path);
         let client = http::client(state);
 
         let resp = http::with_auth(client.get(&url), state).send().await;
@@ -95,7 +101,26 @@ async fn run_stream(app: &AppHandle, state: &ConfigState, path: &str, emit_conne
                 let mut event_name = String::new();
                 let mut data_buf = String::new();
 
-                while let Some(chunk) = stream.next().await {
+                loop {
+                    let next = stream.next();
+                    tokio::pin!(next);
+                    let chunk = tokio::select! {
+                        chunk = &mut next => chunk,
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                            if stream_config_key(state) != stream_key {
+                                tracing::info!("sse {path} endpoint changed; reconnecting");
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    let Some(chunk) = chunk else {
+                        break;
+                    };
+                    if stream_config_key(state) != stream_key {
+                        tracing::info!("sse {path} endpoint changed; reconnecting");
+                        break;
+                    }
                     let bytes = match chunk {
                         Ok(b) => b,
                         Err(e) => {
@@ -117,10 +142,15 @@ async fn run_stream(app: &AppHandle, state: &ConfigState, path: &str, emit_conne
                         if line_str.is_empty() {
                             if !event_name.is_empty() {
                                 let value: serde_json::Value = serde_json::from_str(&data_buf)
-                                    .unwrap_or_else(|_| serde_json::Value::String(data_buf.clone()));
+                                    .unwrap_or_else(|_| {
+                                        serde_json::Value::String(data_buf.clone())
+                                    });
                                 let _ = app.emit(
                                     "push-event",
-                                    PushEvent { event: event_name.clone(), data: value },
+                                    PushEvent {
+                                        event: event_name.clone(),
+                                        data: value,
+                                    },
                                 );
                             }
                             event_name.clear();
@@ -146,5 +176,22 @@ async fn run_stream(app: &AppHandle, state: &ConfigState, path: &str, emit_conne
         // Exponential backoff capped at 30s
         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
         backoff_ms = (backoff_ms * 2).min(30_000);
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct StreamConfigKey {
+    base_url: String,
+    cookie_token: String,
+    client_token: String,
+}
+
+fn stream_config_key(state: &ConfigState) -> StreamConfigKey {
+    let base_url = http::base_url(state);
+    let cfg = state.read();
+    StreamConfigKey {
+        base_url,
+        cookie_token: cfg.cookie_token.clone(),
+        client_token: cfg.client_token.clone(),
     }
 }

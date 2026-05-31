@@ -5,9 +5,10 @@ mod delivery;
 mod error;
 mod http;
 mod notify;
+mod operation_locks;
 mod reminders;
-mod sse;
 mod spec_watch;
+mod sse;
 mod sync;
 mod tray;
 mod upload;
@@ -19,8 +20,9 @@ use tauri_plugin_deep_link::DeepLinkExt;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| "info".into()))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
         .init();
 
     let cfg_state = config::ConfigState::from_disk();
@@ -82,6 +84,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::auth::identify,
             commands::auth::me,
+            commands::auth::validate_device,
             commands::auth::register_device,
             commands::requirements::list_my,
             commands::requirements::list_public_pool,
@@ -98,6 +101,7 @@ pub fn run() {
             commands::sync::trigger_drive_sync,
             commands::config::get_config,
             commands::config::set_config,
+            commands::config::set_availability_status,
             commands::config::test_server,
             commands::shell::open_folder,
             commands::submitter::list_my_projects,
@@ -114,6 +118,7 @@ pub fn run() {
             commands::submitter::download_delivery,
             commands::submitter::start_spec_watcher,
             commands::submitter::stop_spec_watcher,
+            commands::submitter::spec_watcher_status,
             commands::submitter::open_spec_folder,
             commands::submitter::list_drive_root,
             commands::submitter::upload_drive_item,

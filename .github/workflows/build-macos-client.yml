@@ -37,7 +37,8 @@ jobs:
 
       - name: Build unsigned macOS client
         run: |
-          npm run tauri:build --workspace=client-tauri -- \
+          cd client-tauri
+          python ../scripts/tauri_build_and_stamp.py \
             --bundles dmg,app \
             --target universal-apple-darwin \
             --no-sign

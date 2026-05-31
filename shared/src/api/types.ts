@@ -1,4 +1,11 @@
-export type Identity = { id: string; nickname: string; created: boolean };
+export type Identity = {
+  id: string;
+  nickname: string;
+  created: boolean;
+  is_admin?: boolean;
+  availability_status?: "free" | "busy" | "custom";
+  availability_text?: string | null;
+};
 
 export type UserOption = {
   id: string;
@@ -307,7 +314,7 @@ export type MeetingInsight = {
   description: string;
   target_requirement_id: string | null;
   confidence_reason: string | null;
-  status: "pending" | "confirmed" | "dismissed";
+  status: "pending" | "creating_requirement" | "confirmed" | "dismissed";
   created_requirement_id: string | null;
   created_at: string;
   updated_at: string;

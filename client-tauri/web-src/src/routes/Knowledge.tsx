@@ -20,22 +20,45 @@ type AskRun = {
   citations: Hit[];
 };
 
+const DEFAULT_ASK_POLL_LIMIT = 120;
+const DEFAULT_ASK_POLL_INTERVAL_MS = 1000;
+
+function askPollLimit(): number {
+  const value = typeof window === "undefined" ? undefined : Number((window as any).__YQGL_KNOWLEDGE_POLL_LIMIT__);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : DEFAULT_ASK_POLL_LIMIT;
+}
+
+function askPollIntervalMs(): number {
+  const value = typeof window === "undefined" ? undefined : Number((window as any).__YQGL_KNOWLEDGE_POLL_INTERVAL_MS__);
+  return Number.isFinite(value) && value >= 0 ? value : DEFAULT_ASK_POLL_INTERVAL_MS;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((res) => setTimeout(res, ms));
+}
+
 export function Knowledge() {
   const [q, setQ] = useState("");
   const [hits, setHits] = useState<Hit[] | null>(null);
   const [askQ, setAskQ] = useState("");
   const [run, setRun] = useState<AskRun | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [searchBusy, setSearchBusy] = useState(false);
+  const [askBusy, setAskBusy] = useState(false);
 
   // Monotonic token mirrors doAsk's askTokenRef: rapid re-search before the
   // prior query resolves must not let a stale result overwrite the newer one.
   const searchTokenRef = useRef(0);
-  useEffect(() => () => { searchTokenRef.current++; }, []);
+  const searchBusyRef = useRef(false);
+  useEffect(() => () => {
+    searchTokenRef.current++;
+    searchBusyRef.current = false;
+  }, []);
 
   const doSearch = async () => {
-    if (!q.trim()) return;
+    if (!q.trim() || searchBusyRef.current) return;
+    searchBusyRef.current = true;
     const token = ++searchTokenRef.current;
-    setBusy(true);
+    setSearchBusy(true);
     setHits(null);
     try {
       const r = await clientJson<{ hits?: Hit[] }>(
@@ -47,7 +70,10 @@ export function Knowledge() {
       if (token !== searchTokenRef.current) return;
       setHits([]);
     } finally {
-      if (token === searchTokenRef.current) setBusy(false);
+      if (token === searchTokenRef.current) {
+        searchBusyRef.current = false;
+        setSearchBusy(false);
+      }
     }
   };
 
@@ -56,12 +82,18 @@ export function Knowledge() {
   // second click before the first poll finishes creates two concurrent
   // loops that race on `setRun`, making the UI flicker between answers.
   const askTokenRef = useRef(0);
-  useEffect(() => () => { askTokenRef.current++; }, []);
+  const askBusyRef = useRef(false);
+  useEffect(() => () => {
+    askTokenRef.current++;
+    askBusyRef.current = false;
+  }, []);
 
   const doAsk = async () => {
-    if (!askQ.trim()) return;
+    if (!askQ.trim() || askBusyRef.current) return;
+    askBusyRef.current = true;
     const myToken = ++askTokenRef.current;
-    setBusy(true);
+    setAskBusy(true);
+    setRun(null);
     try {
       const start = await clientJson<{ id: string }>("/api/knowledge/ask", {
         method: "POST",
@@ -70,22 +102,31 @@ export function Knowledge() {
       });
       if (!start?.id) throw new Error("ask 后端没返回 run id");
 
-      let attempts = 0;
-      while (attempts < 20) {
+      const limit = askPollLimit();
+      const intervalMs = askPollIntervalMs();
+      for (let attempts = 0; attempts < limit; attempts++) {
         if (askTokenRef.current !== myToken) return;  // superseded / unmounted
         const r = await clientJson<AskRun>(`/api/knowledge/runs/${start.id}`);
         if (askTokenRef.current !== myToken) return;
         setRun(r);
         if (r.status !== "running") break;
-        await new Promise((res) => setTimeout(res, 1000));
-        attempts++;
+        await delay(intervalMs);
+      }
+      if (askTokenRef.current === myToken) {
+        setRun((current) => current?.status === "running"
+          ? { id: start.id, status: "failed", answer_md: "AI 助理处理时间过长，请稍后重试。", citations: [] }
+          : current,
+        );
       }
     } catch (e: any) {
       if (askTokenRef.current === myToken) {
         setRun({ id: "", status: "failed", answer_md: String(e), citations: [] });
       }
     } finally {
-      if (askTokenRef.current === myToken) setBusy(false);
+      if (askTokenRef.current === myToken) {
+        askBusyRef.current = false;
+        setAskBusy(false);
+      }
     }
   };
 
@@ -101,12 +142,16 @@ export function Knowledge() {
         <div className="flex gap-2">
           <Input
             value={q}
-            onChange={(e) => setQ(e.target.value)}
+            onChange={(e) => {
+              setQ(e.target.value);
+              if (!searchBusyRef.current) setHits(null);
+            }}
             onKeyDown={(e) => e.key === "Enter" && doSearch()}
+            disabled={searchBusy}
             prefixSlot={<Search className="h-4 w-4" />}
             placeholder="搜需求编号、会议标题、文件名、关键句…"
           />
-          <Button onClick={doSearch} loading={busy}>搜索</Button>
+          <Button onClick={doSearch} loading={searchBusy}>搜索</Button>
         </div>
         <div className="mt-4">
           {hits == null ? null : hits.length === 0 ? (
@@ -140,11 +185,15 @@ export function Knowledge() {
         <div className="flex gap-2">
           <Input
             value={askQ}
-            onChange={(e) => setAskQ(e.target.value)}
+            onChange={(e) => {
+              setAskQ(e.target.value);
+              if (!askBusyRef.current) setRun(null);
+            }}
             placeholder="问个问题，AI 助理会找证据再回答"
             onKeyDown={(e) => e.key === "Enter" && doAsk()}
+            disabled={askBusy}
           />
-          <Button onClick={doAsk} loading={busy}>问</Button>
+          <Button onClick={doAsk} loading={askBusy}>问</Button>
         </div>
         {run && (
           <div className="mt-4">

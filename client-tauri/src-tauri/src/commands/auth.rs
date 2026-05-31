@@ -22,9 +22,11 @@ pub async fn identify(state: State<'_, ConfigState>, nickname: String) -> Result
     let id: Identity = client
         .post(&url)
         .json(&serde_json::json!({ "nickname": nickname }))
-        .send().await?
+        .send()
+        .await?
         .error_for_status()?
-        .json().await?;
+        .json()
+        .await?;
     Ok(id)
 }
 
@@ -32,7 +34,7 @@ pub async fn identify(state: State<'_, ConfigState>, nickname: String) -> Result
 pub async fn me(state: State<'_, ConfigState>) -> Result<Option<Identity>> {
     let client = http::client(&state);
     let url = http::url(&state, "/api/auth/me");
-    let resp = client.get(&url).send().await?;
+    let resp = http::with_auth(client.get(&url), &state).send().await?;
     // Distinguish "not logged in" (401) from "broken response" (anything else).
     // Previously `resp.json().await.ok()` swallowed JSON-parse errors and
     // returned None, indistinguishable from "logged out" — which forced
@@ -43,18 +45,38 @@ pub async fn me(state: State<'_, ConfigState>) -> Result<Option<Identity>> {
     }
     if !resp.status().is_success() {
         return Err(Error::Other(format!(
-            "/api/auth/me returned {}", resp.status()
+            "/api/auth/me returned {}",
+            resp.status()
         )));
     }
-    let id: Identity = resp.json().await
+    let id: Option<Identity> = resp
+        .json()
+        .await
         .map_err(|e| Error::Other(format!("/api/auth/me body parse failed: {e}")))?;
-    Ok(Some(id))
+    Ok(id)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DeviceToken {
     pub token: String,
     pub device_id: String,
+}
+
+#[tauri::command]
+pub async fn validate_device(state: State<'_, ConfigState>) -> Result<bool> {
+    let client = http::client(&state);
+    let url = http::url(&state, "/api/client-devices/current");
+    let resp = http::with_auth(client.get(&url), &state).send().await?;
+    if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+        return Ok(false);
+    }
+    if !resp.status().is_success() {
+        return Err(Error::Other(format!(
+            "/api/client-devices/current returned {}",
+            resp.status()
+        )));
+    }
+    Ok(true)
 }
 
 #[tauri::command]
@@ -67,15 +89,20 @@ pub async fn register_device(
     let resp = client
         .post(&url)
         .json(&serde_json::json!({ "device_name": device_name, "platform": std::env::consts::OS }))
-        .send().await?
+        .send()
+        .await?
         .error_for_status()?
-        .json::<serde_json::Value>().await?;
+        .json::<serde_json::Value>()
+        .await?;
 
     // Backend returns { device: ClientDeviceOut, client_token: str }.
-    let token = resp.get("client_token").and_then(|v| v.as_str())
+    let token = resp
+        .get("client_token")
+        .and_then(|v| v.as_str())
         .ok_or_else(|| Error::Other("no client_token in response".into()))?
         .to_string();
-    let device_id = resp.get("device")
+    let device_id = resp
+        .get("device")
         .and_then(|d| d.get("id"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
@@ -86,15 +113,16 @@ pub async fn register_device(
     // shared client is intentionally long-lived; the token is attached to each
     // request via `http::auth_headers()` which reads from config every call.
     //
-    // Also clear notification/reminder dedup state — a re-onboarding flow
-    // (same nickname, new device) implies a fresh identity for the user
-    // and they should see legitimate first-time toasts again, not have
-    // them suppressed by yesterday's dedup keys. `set_config` does the
-    // same via `identity_changed` detection, but this command bypasses
-    // it by writing directly to the config.
+    // Also clear notification/reminder dedup state when the token changes:
+    // a re-onboarding flow or server switch implies a fresh device identity.
+    // Same-token launch refreshes must not clear dedup or old reminders would
+    // pop again every time the app starts.
     state.write(|cfg| {
+        let token_changed = cfg.client_token != token;
         cfg.client_token = token.clone();
-        cfg.clear_dedup_state();
+        if token_changed {
+            cfg.clear_dedup_state();
+        }
     })?;
     Ok(DeviceToken { token, device_id })
 }

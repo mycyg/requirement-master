@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertCircle, MessageSquare, Send } from "lucide-react";
 import { parseServerDate } from "@yqgl/shared";
 import { api } from "@/lib/api";
@@ -11,26 +11,57 @@ export function CommentsPanel({ reqId }: { reqId: string }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [loadErr, setLoadErr] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
+  const reqRef = useRef<string | null>(reqId);
+  const sendBusyRef = useRef(false);
 
-  const refresh = () => {
+  const refresh = useCallback(() => {
+    const seq = ++loadSeqRef.current;
     setLoadErr(null);
     // Without the catch, a failed load silently rendered "还没有评论" — a load
     // error was indistinguishable from a genuinely empty comment list.
-    return api.listComments(reqId).then(setItems).catch((e) => setLoadErr(String(e)));
-  };
-  useEffect(() => { refresh(); }, [reqId]);
+    return api
+      .listComments(reqId)
+      .then((rows) => {
+        if (seq === loadSeqRef.current && reqRef.current === reqId) setItems(rows);
+      })
+      .catch((e) => {
+        if (seq === loadSeqRef.current && reqRef.current === reqId) setLoadErr(String(e));
+      });
+  }, [reqId]);
+
+  useEffect(() => {
+    reqRef.current = reqId;
+    setItems([]);
+    setBody("");
+    sendBusyRef.current = false;
+    setBusy(false);
+    setErr(null);
+    refresh();
+    return () => {
+      loadSeqRef.current++;
+      reqRef.current = null;
+      sendBusyRef.current = false;
+    };
+  }, [reqId, refresh]);
 
   const send = async () => {
-    if (!body.trim()) return;
+    if (!body.trim() || sendBusyRef.current) return;
+    sendBusyRef.current = true;
+    const activeReqId = reqId;
     setBusy(true); setErr(null);
     try {
-      await api.addComment(reqId, body.trim());
+      await api.addComment(activeReqId, body.trim());
+      if (reqRef.current !== activeReqId) return;
       setBody("");
       refresh();
     } catch (e: any) {
-      setErr(String(e));
+      if (reqRef.current === activeReqId) setErr(String(e));
     } finally {
-      setBusy(false);
+      if (reqRef.current === activeReqId) {
+        sendBusyRef.current = false;
+        setBusy(false);
+      }
     }
   };
 

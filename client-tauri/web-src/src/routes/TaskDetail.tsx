@@ -28,6 +28,10 @@ import type { Requirement, RequirementWorkspace } from "@yqgl/shared";
 import { DeliveryWizard } from "@/components/DeliveryWizard";
 import { ActionRailDispatch } from "@/components/ActionRailDispatch";
 import { AILiveView } from "@/components/AILiveView";
+import {
+  hasActiveManualAttachmentUpload,
+  useManualAttachmentUploadBusy,
+} from "@/components/FileAttachRail";
 
 export function TaskDetail() {
   const { id = "" } = useParams();
@@ -39,6 +43,7 @@ export function TaskDetail() {
   const [me, setMe] = useState<{ id: string; nickname: string; is_admin?: boolean } | null>(null);
   const [deliveryOpen, setDeliveryOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const manualAttachmentBusy = useManualAttachmentUploadBusy(id);
   // Submitter who also happens to be assigned must explicitly opt in to
   // see worker UI. Default false avoids "wait why is there a 接单 button on
   // my own requirement" confusion.
@@ -47,27 +52,59 @@ export function TaskDetail() {
   // on mount + every push-event + after each claim/start/deliver action, so a
   // slow earlier load could otherwise overwrite a newer one's state.
   const refreshTokenRef = useRef(0);
+  const routeIdRef = useRef(id);
+  const actionBusyRef = useRef(false);
+  const actionTokenRef = useRef(0);
+  const sideActionTokenRef = useRef(0);
+  const mountedRef = useRef(true);
 
-  const refresh = async () => {
-    if (!id) return;
+  const isCurrentAction = (targetId: string, token: number) =>
+    mountedRef.current && routeIdRef.current === targetId && actionTokenRef.current === token;
+
+  const refresh = async (targetId = id) => {
+    if (!targetId) return;
     const token = ++refreshTokenRef.current;
     try {
       const [r, ws, identity] = await Promise.all([
-        invoke<Requirement>("get_requirement", { reqId: id }),
-        invoke<RequirementWorkspace[]>("list_workspaces", { reqId: id }).catch(() => []),
+        invoke<Requirement>("get_requirement", { reqId: targetId }),
+        invoke<RequirementWorkspace[]>("list_workspaces", { reqId: targetId }).catch(() => []),
         invoke<{ id: string; nickname: string; is_admin?: boolean } | null>("me").catch(() => null),
       ]);
-      if (token !== refreshTokenRef.current) return;  // superseded by a newer refresh
+      if (!mountedRef.current || token !== refreshTokenRef.current || routeIdRef.current !== targetId) return;
       setReq(r);
       setWorkspaces(ws);
       setMe(identity);
     } catch (e: any) {
-      if (token !== refreshTokenRef.current) return;
+      if (!mountedRef.current || token !== refreshTokenRef.current || routeIdRef.current !== targetId) return;
       toast({ title: "加载失败", description: String(e), tone: "error" });
     }
   };
 
-  useEffect(() => { refresh(); /* eslint-disable-next-line */ }, [id]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      refreshTokenRef.current++;
+      actionTokenRef.current++;
+      sideActionTokenRef.current++;
+      actionBusyRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    routeIdRef.current = id;
+    refreshTokenRef.current++;
+    actionTokenRef.current++;
+    sideActionTokenRef.current++;
+    setReq(null);
+    setWorkspaces([]);
+    setBusy(false);
+    setDeliveryOpen(false);
+    setWorkerView(false);
+    actionBusyRef.current = false;
+    refresh(id);
+    /* eslint-disable-next-line */
+  }, [id]);
 
   useEvent<{ event: string; data: any }>("push-event", (p) => {
     if (!p?.data?.requirement_id || p.data.requirement_id !== id) return;
@@ -108,41 +145,96 @@ export function TaskDetail() {
   const backHref = space === "dispatch" ? "/?dtab=ready" : "/?tab=mine";
 
   const claim = async () => {
+    const actionReqId = id;
+    if (!actionReqId || actionBusyRef.current) return;
+    const actionToken = ++actionTokenRef.current;
+    actionBusyRef.current = true;
     setBusy(true);
     try {
-      await invoke("claim", { reqId: id });
+      await invoke("claim", { reqId: actionReqId });
+      if (!isCurrentAction(actionReqId, actionToken)) return;
       toast({ title: "已接单", tone: "success" });
-      await refresh();
+      await refresh(actionReqId);
     } catch (e: any) {
-      toast({ title: "接单失败", description: String(e), tone: "error" });
-    } finally { setBusy(false); }
+      if (isCurrentAction(actionReqId, actionToken)) {
+        toast({ title: "接单失败", description: String(e), tone: "error" });
+      }
+    } finally {
+      if (isCurrentAction(actionReqId, actionToken)) {
+        actionBusyRef.current = false;
+        setBusy(false);
+      }
+    }
   };
 
   const startDoing = async () => {
+    const actionReqId = id;
+    if (!actionReqId || actionBusyRef.current) return;
+    const actionToken = ++actionTokenRef.current;
+    actionBusyRef.current = true;
     setBusy(true);
     try {
-      await invoke("patch_status", { reqId: id, status: "doing" });
+      await invoke("patch_status", { reqId: actionReqId, status: "doing" });
+      if (!isCurrentAction(actionReqId, actionToken)) return;
       toast({ title: "已开始", tone: "info" });
-      await refresh();
+      await refresh(actionReqId);
     } catch (e: any) {
-      toast({ title: "状态切换失败", description: String(e), tone: "error" });
-    } finally { setBusy(false); }
+      if (isCurrentAction(actionReqId, actionToken)) {
+        toast({ title: "状态切换失败", description: String(e), tone: "error" });
+      }
+    } finally {
+      if (isCurrentAction(actionReqId, actionToken)) {
+        actionBusyRef.current = false;
+        setBusy(false);
+      }
+    }
   };
 
   const reSync = async () => {
+    const actionReqId = id;
+    if (!actionReqId || actionBusyRef.current) return;
+    const actionToken = ++actionTokenRef.current;
+    actionBusyRef.current = true;
     setBusy(true);
     try {
-      await invoke("trigger_sync", { reqId: id });
+      await invoke("trigger_sync", { reqId: actionReqId });
+      if (!isCurrentAction(actionReqId, actionToken)) return;
       toast({ title: "已发起同步", tone: "info" });
     } catch (e: any) {
-      toast({ title: "同步失败", description: String(e), tone: "error" });
-    } finally { setBusy(false); }
+      if (isCurrentAction(actionReqId, actionToken)) {
+        toast({ title: "同步失败", description: String(e), tone: "error" });
+      }
+    } finally {
+      if (isCurrentAction(actionReqId, actionToken)) {
+        actionBusyRef.current = false;
+        setBusy(false);
+      }
+    }
   };
 
   const openLocal = async () => {
-    const cfg = await invoke<{ sync_root: string }>("get_config");
-    const path = `${cfg.sync_root}\\${req.project_slug}\\${req.code}`;
-    await invoke("open_folder", { path });
+    const actionReqId = id;
+    if (!actionReqId) return;
+    const token = ++sideActionTokenRef.current;
+    const projectSlug = req.project_slug;
+    const code = req.code;
+    const isCurrent = () => mountedRef.current && routeIdRef.current === actionReqId && sideActionTokenRef.current === token;
+    try {
+      const cfg = await invoke<{ sync_root: string }>("get_config");
+      if (!isCurrent()) return;
+      const path = `${cfg.sync_root}\\${projectSlug}\\${code}`;
+      await invoke("open_folder", { path });
+    } catch (e: any) {
+      if (isCurrent()) toast({ title: "打不开本地目录", description: String(e), tone: "error" });
+    }
+  };
+
+  const openClarify = () => {
+    if (hasActiveManualAttachmentUpload(id)) {
+      toast({ title: "附件还在上传中", description: "等上传完成后再让 AI 处理，避免漏文件。", tone: "warn" });
+      return;
+    }
+    nav(`/r/${id}/clarify`);
   };
 
   return (
@@ -256,24 +348,26 @@ export function TaskDetail() {
         {/* Submitter prompt to start AI clarification if status is still draft/clarifying */}
         {meIsSubmitter && (req.status === "draft" || req.status === "clarifying") && (
           <div className="mt-4">
-            <Button
-              variant="accent"
-              leftIcon={<Bot className="h-4 w-4" />}
-              onClick={() => nav(`/r/${req.id}/clarify`)}
-            >
-              {req.status === "draft" ? "去跟 AI 聊聊" : "继续澄清"}
-            </Button>
-          </div>
-        )}
+              <Button
+                variant="accent"
+                leftIcon={<Bot className="h-4 w-4" />}
+                disabled={manualAttachmentBusy}
+                onClick={openClarify}
+              >
+                {manualAttachmentBusy ? "附件上传中" : req.status === "draft" ? "去跟 AI 聊聊" : "继续澄清"}
+              </Button>
+            </div>
+          )}
         {meIsSubmitter && req.status === "summary_ready" && (
           <div className="mt-4 flex gap-2">
-            <Button
-              variant="accent"
-              leftIcon={<Bot className="h-4 w-4" />}
-              onClick={() => nav(`/r/${req.id}/clarify`)}
-            >
-              查看摘要并投递
-            </Button>
+              <Button
+                variant="accent"
+                leftIcon={<Bot className="h-4 w-4" />}
+                disabled={manualAttachmentBusy}
+                onClick={openClarify}
+              >
+                {manualAttachmentBusy ? "附件上传中" : "查看摘要并投递"}
+              </Button>
           </div>
         )}
       </Card>
@@ -340,7 +434,7 @@ export function TaskDetail() {
         {showWorkerUi && (
         <div className="space-y-5">
           {myWs ? (
-            <MyWorkspace ws={myWs} reqId={id} onChange={refresh} />
+            <MyWorkspace key={myWs.id} ws={myWs} reqId={id} onChange={refresh} />
           ) : (
             <Card>
               <EmptyState
@@ -359,6 +453,7 @@ export function TaskDetail() {
         reqId={id}
         projectSlug={req.project_slug}
         code={req.code}
+        onCompleted={() => refresh(id)}
       />
     </div>
   );
@@ -379,47 +474,121 @@ function MyWorkspace({
   const [blocked, setBlocked] = useState(ws.blocked_reason ?? "");
   const [newItem, setNewItem] = useState("");
   const [newUpdate, setNewUpdate] = useState("");
+  const [itemBusy, setItemBusy] = useState(false);
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const [pendingItemIds, setPendingItemIds] = useState<Set<string>>(() => new Set());
+  const itemBusyRef = useRef(false);
+  const pendingItemIdsRef = useRef<Set<string>>(new Set());
+  const updateBusyRef = useRef(false);
+  const workspaceSaveBusyRef = useRef(false);
+  const workspacePendingPatchRef = useRef<Record<string, any> | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      itemBusyRef.current = false;
+      pendingItemIdsRef.current.clear();
+      updateBusyRef.current = false;
+      workspaceSaveBusyRef.current = false;
+      workspacePendingPatchRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    setPhase(ws.phase);
+    setPct(ws.progress_percent);
+    setNote(ws.status_note ?? "");
+    setBlocked(ws.blocked_reason ?? "");
+  }, [ws.id, ws.updated_at, ws.phase, ws.progress_percent, ws.status_note, ws.blocked_reason]);
+
+  const setItemPending = (itemId: string, pending: boolean) => {
+    const next = new Set(pendingItemIdsRef.current);
+    if (pending) next.add(itemId);
+    else next.delete(itemId);
+    pendingItemIdsRef.current = next;
+    if (mountedRef.current) setPendingItemIds(next);
+  };
 
   // All workspace writes surface errors via toast — previously every
   // failure (network drop, status conflict) was silently swallowed and
   // the user's edit was lost without any feedback.
-  const save = async (patch: Record<string, any>) => {
+  const drainWorkspaceSaveQueue = async () => {
+    if (workspaceSaveBusyRef.current) return;
+    workspaceSaveBusyRef.current = true;
     try {
-      await invoke("patch_my_workspace", { reqId, patch });
-    } catch (e: any) {
-      toast({ title: "保存失败", description: String(e), tone: "error" });
+      while (workspacePendingPatchRef.current) {
+        const patch = workspacePendingPatchRef.current;
+        workspacePendingPatchRef.current = null;
+        try {
+          await invoke("patch_my_workspace", { reqId, patch });
+        } catch (e: any) {
+          if (mountedRef.current) toast({ title: "保存失败", description: String(e), tone: "error" });
+        }
+      }
+    } finally {
+      workspaceSaveBusyRef.current = false;
     }
   };
 
+  const save = (patch: Record<string, any>) => {
+    workspacePendingPatchRef.current = { ...(workspacePendingPatchRef.current ?? {}), ...patch };
+    void drainWorkspaceSaveQueue();
+  };
+
   const addItem = async () => {
-    if (!newItem.trim()) return;
+    const title = newItem.trim();
+    if (!title || itemBusyRef.current) return;
+    itemBusyRef.current = true;
+    setItemBusy(true);
     try {
-      await invoke("add_workspace_item", { reqId, title: newItem.trim() });
+      await invoke("add_workspace_item", { reqId, title });
+      if (!mountedRef.current) return;
       setNewItem("");
       onChange();
     } catch (e: any) {
-      toast({ title: "添加失败", description: String(e), tone: "error" });
+      if (mountedRef.current) toast({ title: "添加失败", description: String(e), tone: "error" });
+    } finally {
+      if (mountedRef.current) setItemBusy(false);
+      itemBusyRef.current = false;
     }
   };
 
   const toggleItem = async (itemId: string, status: "todo" | "doing" | "done") => {
+    if (pendingItemIdsRef.current.has(itemId)) return;
+    setItemPending(itemId, true);
     try {
       await invoke("patch_workspace_item", { itemId, patch: { status } });
+      if (!mountedRef.current) return;
       onChange();
     } catch (e: any) {
-      toast({ title: "更新失败", description: String(e), tone: "error" });
+      if (mountedRef.current) toast({ title: "更新失败", description: String(e), tone: "error" });
+    } finally {
+      setItemPending(itemId, false);
     }
   };
 
   const addUpdate = async () => {
-    if (!newUpdate.trim()) return;
+    const body = newUpdate.trim();
+    if (!body || updateBusyRef.current) return;
+    updateBusyRef.current = true;
+    setUpdateBusy(true);
     try {
-      await invoke("add_workspace_update", { reqId, body: newUpdate.trim() });
+      await invoke("add_workspace_update", { reqId, body });
+      if (!mountedRef.current) return;
       setNewUpdate("");
       onChange();
     } catch (e: any) {
-      toast({ title: "记笔记失败", description: String(e), tone: "error" });
+      if (mountedRef.current) toast({ title: "记笔记失败", description: String(e), tone: "error" });
+    } finally {
+      if (mountedRef.current) setUpdateBusy(false);
+      updateBusyRef.current = false;
     }
+  };
+
+  const saveProgress = (value: number) => {
+    save({ progress_percent: value });
   };
 
   return (
@@ -445,7 +614,13 @@ function MyWorkspace({
           step={5}
           value={pct}
           onChange={(e) => setPct(Number(e.target.value))}
-          onMouseUp={() => save({ progress_percent: pct })}
+          onPointerUp={(e) => saveProgress(Number(e.currentTarget.value))}
+          onKeyUp={(e) => {
+            if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(e.key)) {
+              saveProgress(Number(e.currentTarget.value));
+            }
+          }}
+          onBlur={(e) => saveProgress(Number(e.currentTarget.value))}
           className="w-full mt-1 accent-[#6B5BFF]"
         />
       </label>
@@ -480,6 +655,7 @@ function MyWorkspace({
               <input
                 type="checkbox"
                 checked={it.status === "done"}
+                disabled={pendingItemIds.has(it.id)}
                 onChange={() => toggleItem(it.id, it.status === "done" ? "todo" : "done")}
               />
               <span className={`text-body-sm ${it.status === "done" ? "line-through text-ink-faint" : "text-ink"}`}>
@@ -493,9 +669,14 @@ function MyWorkspace({
               placeholder="加一项…"
               value={newItem}
               onChange={(e) => setNewItem(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && addItem()}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  addItem();
+                }
+              }}
             />
-            <Button size="sm" variant="secondary" onClick={addItem}>加</Button>
+            <Button size="sm" variant="secondary" loading={itemBusy} disabled={!newItem.trim() || itemBusy} onClick={addItem}>加</Button>
           </div>
         </div>
       </div>
@@ -510,7 +691,7 @@ function MyWorkspace({
           placeholder="记一条进展…"
         />
         <div className="mt-1 flex justify-end">
-          <Button size="sm" onClick={addUpdate} disabled={!newUpdate.trim()}>记一笔</Button>
+          <Button size="sm" loading={updateBusy} onClick={addUpdate} disabled={!newUpdate.trim() || updateBusy}>记一笔</Button>
         </div>
         <div className="mt-3 space-y-2 max-h-48 overflow-auto">
           {ws.updates?.slice(0, 10).map((u) => (

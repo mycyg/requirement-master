@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { NavLink, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import {
   CheckCircle2,
@@ -50,10 +50,24 @@ export function SidebarDispatch() {
   const activeTab = pathname === "/" ? params.get("dtab") || "review" : null;
 
   const [rows, setRows] = useState<Requirement[] | null>(null);
-  const loadCounts = async () => {
-    try { setRows(await invoke<Requirement[]>("list_my", { mine: true })); }
-    catch { /* badge is best-effort — don't surface errors in the chrome */ }
-  };
+  const mountedRef = useRef(true);
+  const loadTokenRef = useRef(0);
+  const loadCounts = useCallback(async () => {
+    const token = ++loadTokenRef.current;
+    try {
+      const next = await invoke<Requirement[]>("list_my", { mine: true });
+      if (mountedRef.current && token === loadTokenRef.current) setRows(next);
+    } catch {
+      // badge is best-effort — don't surface errors in the chrome
+    }
+  }, []);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadTokenRef.current++;
+    };
+  }, []);
   useEffect(() => { loadCounts(); }, []);
   // Live: a delivery (requirement.updated → delivered) bumps the 待我验收 count
   // even when the user is on another page.

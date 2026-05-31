@@ -36,6 +36,20 @@ export function Modal({
   footer,
 }: ModalProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  const wasOpenRef = useRef(false);
+  const restoreFocusRef = useRef<HTMLElement | null>(null);
+
+  onCloseRef.current = onClose;
+
+  if (open && !wasOpenRef.current && typeof document !== "undefined") {
+    restoreFocusRef.current = document.activeElement as HTMLElement | null;
+  }
+
+  useEffect(() => {
+    wasOpenRef.current = open;
+    if (!open) restoreFocusRef.current = null;
+  }, [open]);
 
   // Lock body scroll while open (ref-counted across Modal+Drawer stack).
   useEffect(() => {
@@ -47,56 +61,69 @@ export function Modal({
   }, [open]);
 
   // ESC to close + focus trap (minimal: keep focus inside) + focus
-  // restoration so keyboard users land back on whatever opened the modal.
+    // restoration so keyboard users land back on whatever opened the modal.
   useEffect(() => {
     if (!open) return;
-    // Remember what was focused so we can restore on close. Without this,
-    // a keyboard user closing a modal lands on `<body>` and has to tab
-    // through the entire page to get back to the trigger button.
-    const prevFocus = document.activeElement as HTMLElement | null;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") onCloseRef.current();
       if (e.key === "Tab" && dialogRef.current) {
         const focusables = dialogRef.current.querySelectorAll<HTMLElement>(
           'a, button, input, textarea, select, [tabindex]:not([tabindex="-1"])',
         );
         const list = Array.from(focusables).filter((el) => !el.hasAttribute("disabled"));
-        if (list.length === 0) return;
+        if (list.length === 0) {
+          dialogRef.current.focus();
+          e.preventDefault();
+          return;
+        }
         const first = list[0];
         const last = list[list.length - 1];
-        if (e.shiftKey && document.activeElement === first) {
+        const active = document.activeElement as HTMLElement | null;
+        const activeIsTabTarget = active ? list.includes(active) : false;
+        if (!active || !dialogRef.current.contains(active) || active === dialogRef.current || !activeIsTabTarget) {
+          (e.shiftKey ? last : first).focus();
+          e.preventDefault();
+        } else if (e.shiftKey && active === first) {
           last.focus();
           e.preventDefault();
-        } else if (!e.shiftKey && document.activeElement === last) {
+        } else if (!e.shiftKey && active === last) {
           first.focus();
           e.preventDefault();
         }
       }
     };
     window.addEventListener("keydown", onKey);
-    queueMicrotask(() => dialogRef.current?.focus());
+    queueMicrotask(() => {
+      const dialog = dialogRef.current;
+      if (!dialog) return;
+      if (dialog.contains(document.activeElement)) return;
+      const explicitAutoFocus = dialog.querySelector<HTMLElement>("[autofocus]");
+      if (explicitAutoFocus) return;
+      dialog.focus();
+    });
     return () => {
       window.removeEventListener("keydown", onKey);
       // Restore focus to the element that had it before the modal opened,
       // if it's still in the DOM.
+      const prevFocus = restoreFocusRef.current;
       if (prevFocus && document.body.contains(prevFocus)) {
         try { prevFocus.focus(); } catch { /* ignore */ }
       }
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
   return createPortal(
     <div
       className="fixed inset-0 z-50 grid place-items-center p-4 anim-fade-up"
       onMouseDown={(e) => {
-        if (dismissOnBackdrop && e.target === e.currentTarget) onClose();
+        if (dismissOnBackdrop && e.target === e.currentTarget) onCloseRef.current();
       }}
     >
       <div
         className="absolute inset-0 bg-ink/40 backdrop-blur-2"
         aria-hidden="true"
-        onMouseDown={() => dismissOnBackdrop && onClose()}
+        onMouseDown={() => dismissOnBackdrop && onCloseRef.current()}
       />
       <div
         ref={dialogRef}

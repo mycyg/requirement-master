@@ -1,4 +1,4 @@
-import { forwardRef, type HTMLAttributes } from "react";
+import { forwardRef, type HTMLAttributes, type KeyboardEvent, type MouseEvent } from "react";
 import { cn } from "./cn";
 
 export type CardVariant = "glass" | "glass-strong" | "glass-quiet" | "glass-sunken";
@@ -18,12 +18,24 @@ export interface CardProps extends HTMLAttributes<HTMLDivElement> {
 }
 
 export const Card = forwardRef<HTMLDivElement, CardProps>(function Card(
-  { variant = "glass", padding = "md", interactive, className, ...rest },
+  { variant = "glass", padding = "md", interactive, className, onClick, onKeyDown, role, tabIndex, ...rest },
   ref,
 ) {
+  const actsLikeButton = interactive && !!onClick;
+  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    onKeyDown?.(event);
+    if (event.defaultPrevented || !actsLikeButton) return;
+    if (event.target !== event.currentTarget) return;
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    onClick?.(event as unknown as MouseEvent<HTMLDivElement>);
+  };
+
   return (
     <div
       ref={ref}
+      role={actsLikeButton ? (role ?? "button") : role}
+      tabIndex={actsLikeButton ? (tabIndex ?? 0) : tabIndex}
       className={cn(
         variant,
         PAD[padding],
@@ -31,6 +43,8 @@ export const Card = forwardRef<HTMLDivElement, CardProps>(function Card(
           "transition cursor-pointer hover:-translate-y-0.5 hover:shadow-e3 hover:border-accent/30",
         className,
       )}
+      onClick={onClick}
+      onKeyDown={handleKeyDown}
       {...rest}
     />
   );

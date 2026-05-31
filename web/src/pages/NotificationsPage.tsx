@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { Bell, CheckCheck, ExternalLink, Inbox } from "lucide-react";
 import { parseServerDate } from "@yqgl/shared";
@@ -19,38 +19,51 @@ export function NotificationsPage() {
   const [rows, setRows] = useState<AppNotification[]>([]);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
+  const statusRef = useRef(status);
 
-  const load = async () => {
-    setBusy(true); setErr(null);
+  const load = async (targetStatus = status, clearErr = true) => {
+    const seq = ++loadSeqRef.current;
+    setBusy(true);
+    if (clearErr) setErr(null);
     try {
-      setRows(await api.listNotifications(status));
+      const nextRows = await api.listNotifications(targetStatus);
+      if (seq === loadSeqRef.current) setRows(nextRows);
     } catch (e: any) {
-      setErr(String(e));
+      if (seq === loadSeqRef.current) setErr(String(e));
     } finally {
-      setBusy(false);
+      if (seq === loadSeqRef.current) setBusy(false);
     }
   };
 
-  useEffect(() => { load(); }, [status]);
+  useEffect(() => {
+    statusRef.current = status;
+    load(status);
+  }, [status]);
+
+  const switchStatus = (next: "unread" | "all") => {
+    statusRef.current = next;
+    setStatus(next);
+  };
 
   const markRead = async (id: string) => {
+    setErr(null);
     try {
       await api.readNotification(id);
     } catch (e: any) {
-      // Without this, network/auth failures produced unhandled promise
-      // rejections — user clicked "已读", nothing changed, no feedback.
-      console.warn("markRead failed", e);
+      setErr(`标记已读失败：${String(e)}`);
     } finally {
-      await load();
+      await load(statusRef.current, false);
     }
   };
   const readAll = async () => {
+    setErr(null);
     try {
       await api.readAllNotifications();
     } catch (e: any) {
-      console.warn("readAll failed", e);
+      setErr(`全部已读失败：${String(e)}`);
     } finally {
-      await load();
+      await load(statusRef.current, false);
     }
   };
 
@@ -71,11 +84,11 @@ export function NotificationsPage() {
       </div>
 
       <div className="mt-6 flex gap-2 border-b border-stone-200">
-        <button className={`tab-button ${status === "unread" ? "border-stone-950 text-stone-950" : "border-transparent text-stone-500"}`} onClick={() => setStatus("unread")}>
+        <button className={`tab-button ${status === "unread" ? "border-stone-950 text-stone-950" : "border-transparent text-stone-500"}`} onClick={() => switchStatus("unread")}>
           <Bell className="h-4 w-4" aria-hidden="true" />
           未读
         </button>
-        <button className={`tab-button ${status === "all" ? "border-stone-950 text-stone-950" : "border-transparent text-stone-500"}`} onClick={() => setStatus("all")}>
+        <button className={`tab-button ${status === "all" ? "border-stone-950 text-stone-950" : "border-transparent text-stone-500"}`} onClick={() => switchStatus("all")}>
           <Inbox className="h-4 w-4" aria-hidden="true" />
           全部
         </button>

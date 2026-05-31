@@ -247,6 +247,14 @@ body {
   border-radius: var(--radius-md);
 }
 
+.command-menu-panel {
+  background: #ffffff;
+}
+
+[data-theme="dark"] .command-menu-panel {
+  background: #181826;
+}
+
 .hairline-top {
   background-image: linear-gradient(to bottom, var(--hairline) 0, transparent 1px);
 }

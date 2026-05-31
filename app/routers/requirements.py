@@ -334,8 +334,10 @@ async def update_status(
             sync_legacy_lead(r)
     elif new == "delivered" and not r.delivered_at:
         r.delivered_at = now
-    elif new == "delivery_doc_pending" and not r.delivered_at:
-        r.delivered_at = now
+    elif new == "delivery_doc_pending":
+        if not r.delivered_at:
+            r.delivered_at = now
+        r.delivery_doc_ready_at = None
     elif new == "accepted" and not r.accepted_at:
         r.accepted_at = now
         r.done_at = now

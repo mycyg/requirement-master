@@ -5,6 +5,7 @@ to write a customer-facing markdown doc explaining what was delivered.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import shutil
 import tempfile
@@ -25,6 +26,9 @@ MAX_ZIP_FILES = 2000
 MAX_ZIP_ENTRY_BYTES = 100 * 1024 * 1024
 MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024
 MAX_ZIP_COMPRESSION_RATIO = 200
+MAX_SYNC_PARSE_BYTES = 8 * 1024 * 1024
+TEXT_PREVIEW_CHARS = 2000
+TEXT_PREVIEW_BYTES = 16 * 1024
 
 SYSTEM = """You are a delivery-documentation assistant. Based on the original requirement and the package submitted by the implementer, write a requester-friendly markdown delivery note.
 
@@ -55,14 +59,44 @@ Optional. If there are no known limits, say so in the user's language.
 async def generate_doc(req_title: str, req_summary_md: str, zip_path: Path,
                        prior_round_files: list[str] | None = None) -> str:
     """Returns delivery_doc_md (a markdown string)."""
+    try:
+        files_block, diff_block = await asyncio.to_thread(
+            _build_delivery_context,
+            zip_path,
+            prior_round_files or [],
+        )
+    except Exception as e:
+        return f"## 交付文档生成失败\n\n解包失败: {e}"
+
+    user_msg = (
+        f"# Original Requirement\nTitle: {req_title}\n\n{req_summary_md}\n\n"
+        f"# Submitted Delivery Package: File List And Content Previews\n{files_block}"
+        f"{diff_block}"
+    )
+
+    try:
+        resp = await _client.messages.create(
+            model=settings.llm_model,
+            max_tokens=8192,
+            system=SYSTEM,
+            messages=[{"role": "user", "content": user_msg}],
+        )
+    except Exception as e:
+        logger.exception("delivery doc LLM call failed")
+        return f"## 交付文档生成失败\n\nLLM 调用失败: {e}"
+
+    text = "".join(b.text for b in resp.content if b.type == "text").strip()
+    if not text:
+        return "## 交付文档\n\n(LLM 未返回任何文本)"
+    return text
+
+
+def _build_delivery_context(zip_path: Path, prior_round_files: list[str] | None = None) -> tuple[str, str]:
     with tempfile.TemporaryDirectory(prefix="yqgl-deliv-") as td:
         tmp = Path(td)
-        try:
-            entries = inspect_zip_entries(zip_path)
-            with zipfile.ZipFile(zip_path) as z:
-                _safe_extract_entries(z, entries, tmp)
-        except Exception as e:
-            return f"## 交付文档生成失败\n\n解包失败: {e}"
+        entries = inspect_zip_entries(zip_path)
+        with zipfile.ZipFile(zip_path) as z:
+            _safe_extract_entries(z, entries, tmp)
 
         chunks: list[str] = []
         files_seen = 0
@@ -72,17 +106,17 @@ async def generate_doc(req_title: str, req_summary_md: str, zip_path: Path,
             files_seen += 1
             rel = p.relative_to(tmp).as_posix()
             try:
-                if is_parseable(p.name, None):
+                size = p.stat().st_size
+                if is_parseable(p.name, None) and size <= MAX_SYNC_PARSE_BYTES:
                     preview, _ = parse_file(p)
                     body = preview or "(empty)"
                 else:
-                    try:
-                        body = p.read_text(encoding="utf-8")[:2000]
-                    except Exception:
-                        body = f"(binary file, {p.stat().st_size}B)"
+                    body = _read_text_preview(p)
+                    if not body:
+                        body = f"(binary or large parse-skipped file, {size}B)"
             except Exception as e:
                 body = f"(read failed: {e})"
-            chunks.append(f"### {rel}  ({p.stat().st_size}B)\n```\n{body[:2000]}\n```")
+            chunks.append(f"### {rel}  ({p.stat().st_size}B)\n```\n{body[:TEXT_PREVIEW_CHARS]}\n```")
             if files_seen >= 25:
                 chunks.append(f"... (more files omitted)")
                 break
@@ -97,27 +131,16 @@ async def generate_doc(req_title: str, req_summary_md: str, zip_path: Path,
             if added or removed:
                 diff_block = f"\n\n# Difference From Previous Delivery Round\nAdded: {added}\nRemoved: {removed}"
 
-        user_msg = (
-            f"# Original Requirement\nTitle: {req_title}\n\n{req_summary_md}\n\n"
-            f"# Submitted Delivery Package: File List And Content Previews\n{files_block}"
-            f"{diff_block}"
-        )
+        return files_block, diff_block
 
-        try:
-            resp = await _client.messages.create(
-                model=settings.llm_model,
-                max_tokens=8192,
-                system=SYSTEM,
-                messages=[{"role": "user", "content": user_msg}],
-            )
-        except Exception as e:
-            logger.exception("delivery doc LLM call failed")
-            return f"## 交付文档生成失败\n\nLLM 调用失败: {e}"
 
-        text = "".join(b.text for b in resp.content if b.type == "text").strip()
-        if not text:
-            return "## 交付文档\n\n(LLM 未返回任何文本)"
-        return text
+def _read_text_preview(path: Path) -> str:
+    try:
+        with path.open("rb") as f:
+            data = f.read(TEXT_PREVIEW_BYTES)
+        return data.decode("utf-8", errors="replace")[:TEXT_PREVIEW_CHARS]
+    except Exception:
+        return ""
 
 
 def list_zip_files(zip_path: Path) -> list[str]:

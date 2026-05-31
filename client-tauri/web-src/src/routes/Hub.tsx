@@ -16,11 +16,25 @@ export function Hub() {
 
   const [items, setItems] = useState<Requirement[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [actionBusy, setActionBusy] = useState<Record<string, true>>({});
   // Monotonic token: fast tab-mashing fires overlapping IPC calls whose
   // responses can arrive out of order. Only the latest request is allowed
   // to write setItems, so a stale tab's result never lands under the
   // current tab header.
   const reqTokenRef = useRef(0);
+  const actionBusyRef = useRef(new Set<string>());
+  const actionTokenSeqRef = useRef(0);
+  const actionTokensRef = useRef(new Map<string, number>());
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      actionTokensRef.current.clear();
+      actionBusyRef.current.clear();
+    };
+  }, []);
 
   const refresh = async () => {
     const token = ++reqTokenRef.current;
@@ -74,24 +88,61 @@ export function Hub() {
     delivered: "近期交付",
   }[tab]), [tab]);
 
-  const claim = async (id: string) => {
+  const setReqActionBusy = (id: string, busy: boolean) => {
+    if (busy) actionBusyRef.current.add(id);
+    else actionBusyRef.current.delete(id);
+    if (!mountedRef.current) return;
+    setActionBusy((prev) => {
+      if (busy) return prev[id] ? prev : { ...prev, [id]: true };
+      if (!prev[id]) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  };
+
+  const runReqAction = async (
+    id: string,
+    fn: () => Promise<unknown>,
+    okToast: { title: string; tone: "success" | "info" },
+    errTitle: string,
+  ) => {
+    if (actionBusyRef.current.has(id)) return;
+    const token = ++actionTokenSeqRef.current;
+    actionTokensRef.current.set(id, token);
+    const isCurrent = () => mountedRef.current && actionTokensRef.current.get(id) === token;
+    setReqActionBusy(id, true);
     try {
-      await invoke("claim", { reqId: id });
-      toast({ title: "已接单", tone: "success" });
+      await fn();
+      if (!isCurrent()) return;
+      toast(okToast);
       refresh();
     } catch (e: any) {
-      toast({ title: "接单失败", description: String(e), tone: "error" });
+      if (isCurrent()) toast({ title: errTitle, description: String(e), tone: "error" });
+    } finally {
+      if (isCurrent()) {
+        actionTokensRef.current.delete(id);
+        setReqActionBusy(id, false);
+      }
     }
   };
 
+  const claim = async (id: string) => {
+    await runReqAction(
+      id,
+      () => invoke("claim", { reqId: id }),
+      { title: "已接单", tone: "success" },
+      "接单失败",
+    );
+  };
+
   const startDoing = async (id: string) => {
-    try {
-      await invoke("patch_status", { reqId: id, status: "doing" });
-      toast({ title: "已开始", tone: "info" });
-      refresh();
-    } catch (e: any) {
-      toast({ title: "状态切换失败", description: String(e), tone: "error" });
-    }
+    await runReqAction(
+      id,
+      () => invoke("patch_status", { reqId: id, status: "doing" }),
+      { title: "已开始", tone: "info" },
+      "状态切换失败",
+    );
   };
 
   return (
@@ -170,11 +221,23 @@ export function Hub() {
               req={r}
               action={
                 r.status === "ready" ? (
-                  <Button variant="accent" size="sm" onClick={(e) => { e.stopPropagation(); claim(r.id); }}>
+                  <Button
+                    variant="accent"
+                    size="sm"
+                    loading={!!actionBusy[r.id]}
+                    disabled={!!actionBusy[r.id]}
+                    onClick={(e) => { e.stopPropagation(); claim(r.id); }}
+                  >
                     接单
                   </Button>
                 ) : r.status === "claimed" ? (
-                  <Button variant="accent" size="sm" onClick={(e) => { e.stopPropagation(); startDoing(r.id); }}>
+                  <Button
+                    variant="accent"
+                    size="sm"
+                    loading={!!actionBusy[r.id]}
+                    disabled={!!actionBusy[r.id]}
+                    onClick={(e) => { e.stopPropagation(); startDoing(r.id); }}
+                  >
                     开始做
                   </Button>
                 ) : null

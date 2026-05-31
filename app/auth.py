@@ -106,6 +106,13 @@ def current_user(
     yqgl_id: str | None = Cookie(default=None),
     x_yqgl_client_token: str | None = Header(default=None, alias=LOCAL_CLIENT_HEADER),
 ) -> User:
+    # The desktop client sends its durable identity through the worker token.
+    # WebView cookie jars can lag behind or carry a stale browser identity, so
+    # a valid client token wins over the cookie when both are present.
+    user = _user_from_worker_token(db, x_yqgl_client_token)
+    if user:
+        touch_user(user.id)
+        return user
     # Soft-deleted users must be treated as if they don't exist for auth
     # purposes — otherwise admin's "DELETE user" is meaningless for any
     # session that already had a valid cookie.
@@ -117,11 +124,6 @@ def current_user(
         if user:
             touch_user(user.id)
             return user
-    # Fall back to worker token (used by the desktop client's webview).
-    user = _user_from_worker_token(db, x_yqgl_client_token)
-    if user:
-        touch_user(user.id)
-        return user
     raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="not identified")
 
 
@@ -130,6 +132,10 @@ def optional_current_user(
     yqgl_id: str | None = Cookie(default=None),
     x_yqgl_client_token: str | None = Header(default=None, alias=LOCAL_CLIENT_HEADER),
 ) -> User | None:
+    user = _user_from_worker_token(db, x_yqgl_client_token)
+    if user:
+        touch_user(user.id)
+        return user
     token = _verify(yqgl_id)
     if token:
         user = db.query(User).filter(
@@ -138,10 +144,7 @@ def optional_current_user(
         if user:
             touch_user(user.id)
             return user
-    user = _user_from_worker_token(db, x_yqgl_client_token)
-    if user:
-        touch_user(user.id)
-    return user
+    return None
 
 
 def _lookup_client_device(db: Session, user: User, token: str | None) -> ClientDevice | None:
@@ -207,6 +210,10 @@ def require_stream_user(
     token = _verify(yqgl_id)
     db = SessionLocal()
     try:
+        user = _user_from_worker_token(db, x_yqgl_client_token)
+        if user:
+            touch_user(user.id)
+            return StreamUser(id=user.id, nickname=user.nickname)
         if token:
             row = db.query(User.id, User.nickname).filter(
                 User.cookie_token == token, User.deleted_at.is_(None),
@@ -214,11 +221,6 @@ def require_stream_user(
             if row:
                 touch_user(row.id)
                 return StreamUser(id=row.id, nickname=row.nickname)
-        # Fall back to worker token
-        user = _user_from_worker_token(db, x_yqgl_client_token)
-        if user:
-            touch_user(user.id)
-            return StreamUser(id=user.id, nickname=user.nickname)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="not identified")
     finally:
         db.close()
@@ -249,3 +251,35 @@ def forget_user_cookie(db: Session, user: User) -> None:
     invalid immediately. Used on soft-delete and on /logout."""
     user.cookie_token = _make_token()
     db.flush()
+
+
+def forget_presented_client_token(db: Session, raw_token: str | None) -> str | None:
+    """Revoke the client token presented on this request, regardless of cookie user."""
+    if not raw_token:
+        return None
+    token = raw_token.strip()
+    if not token:
+        return None
+    device = (
+        db.query(ClientDevice)
+        .filter(
+            ClientDevice.client_token_hash == hash_client_token(token),
+            ClientDevice.revoked_at.is_(None),
+        )
+        .first()
+    )
+    if device:
+        device.revoked_at = datetime.utcnow()
+        db.flush()
+        return device.user_id
+    return None
+
+
+def forget_client_token(db: Session, user: User, raw_token: str | None) -> str | None:
+    """Revoke the desktop/WebView token carried by /logout.
+
+    `user` is kept for compatibility with older call sites; revocation must
+    follow the presented token, not the cookie-resolved user, because WebView
+    requests can carry a stale browser cookie and a separate client token.
+    """
+    return forget_presented_client_token(db, raw_token)

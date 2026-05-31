@@ -26,9 +26,11 @@ export function AdminPanel() {
   const [checked, setChecked] = useState(false);
 
   useEffect(() => {
+    let mounted = true;
     invoke<Me>("me")
-      .then((m) => { setMe(m); setChecked(true); })
-      .catch(() => setChecked(true));
+      .then((m) => { if (mounted) { setMe(m); setChecked(true); } })
+      .catch(() => { if (mounted) setChecked(true); });
+    return () => { mounted = false; };
   }, []);
 
   if (!checked) return null;
@@ -62,39 +64,73 @@ function ProjectsSection() {
   const [newName, setNewName] = useState("");
   const [newSlug, setNewSlug] = useState("");
   const [busy, setBusy] = useState(false);
+  const [deletingIds, setDeletingIds] = useState<Set<string>>(() => new Set());
+  const createBusyRef = useRef(false);
+  const deletingIdsRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
+  const refreshSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   const refresh = useCallback(() => {
+    const seq = ++refreshSeqRef.current;
     invoke<Project[]>("list_my_projects")
-      .then(setProjects)
-      .catch((e) => toast({ title: "项目列表加载失败", description: String(e), tone: "error" }));
+      .then((rows) => { if (mountedRef.current && seq === refreshSeqRef.current) setProjects(rows); })
+      .catch((e) => {
+        if (mountedRef.current && seq === refreshSeqRef.current) {
+          toast({ title: "项目列表加载失败", description: String(e), tone: "error" });
+        }
+      });
   }, []);
 
   useEffect(() => { refresh(); }, [refresh]);
 
   const createOne = async () => {
+    if (createBusyRef.current) return;
     const name = newName.trim();
     const slug = newSlug.trim();
     if (!name || !slug) { toast({ title: "项目名和 slug 都要填", tone: "warn" }); return; }
     if (!/^[a-z0-9-]+$/.test(slug)) { toast({ title: "slug 只能用小写字母/数字/横线", tone: "warn" }); return; }
+    createBusyRef.current = true;
     setBusy(true);
     try {
       await invoke("create_project", { name, slug });
-      toast({ title: `已建项目 ${name}`, tone: "success" });
-      setNewName(""); setNewSlug("");
-      refresh();
+      if (mountedRef.current) {
+        toast({ title: `已建项目 ${name}`, tone: "success" });
+        setNewName(""); setNewSlug("");
+        refresh();
+      }
     } catch (e: any) {
-      toast({ title: "创建失败", description: String(e), tone: "error" });
-    } finally { setBusy(false); }
+      if (mountedRef.current) toast({ title: "创建失败", description: String(e), tone: "error" });
+    } finally {
+      createBusyRef.current = false;
+      if (mountedRef.current) setBusy(false);
+    }
   };
 
   const removeOne = async (p: Project) => {
+    if (deletingIdsRef.current.has(p.id)) return;
     if (!confirm(`确定归档（软删）项目「${p.name}」吗？项目下的需求不会消失。`)) return;
+    const nextDeleting = new Set(deletingIdsRef.current);
+    nextDeleting.add(p.id);
+    deletingIdsRef.current = nextDeleting;
+    setDeletingIds(nextDeleting);
     try {
       await invoke("delete_project", { projectId: p.id });
-      toast({ title: "已归档", tone: "info" });
-      refresh();
+      if (mountedRef.current) {
+        toast({ title: "已归档", tone: "info" });
+        refresh();
+      }
     } catch (e: any) {
-      toast({ title: "归档失败", description: String(e), tone: "error" });
+      if (mountedRef.current) toast({ title: "归档失败", description: String(e), tone: "error" });
+    } finally {
+      const next = new Set(deletingIdsRef.current);
+      next.delete(p.id);
+      deletingIdsRef.current = next;
+      if (mountedRef.current) setDeletingIds(next);
     }
   };
 
@@ -154,7 +190,7 @@ function ProjectsSection() {
               <button
                 type="button"
                 onClick={() => removeOne(p)}
-                disabled={!!p.deleted_at}
+                disabled={!!p.deleted_at || deletingIds.has(p.id)}
                 className="h-7 w-7 grid place-items-center rounded-sm text-ink-faint hover:bg-error-soft hover:text-error transition disabled:opacity-30"
                 aria-label="归档"
               >
@@ -173,7 +209,9 @@ function ProjectsSection() {
 function UsersSection({ meId }: { meId: string }) {
   const [users, setUsers] = useState<UserRow[] | null>(null);
   const [search, setSearch] = useState("");
-  const [updating, setUpdating] = useState<string | null>(null);
+  const [updatingIds, setUpdatingIds] = useState<Set<string>>(() => new Set());
+  const updatingIdsRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
 
   // Monotonic token: the 200ms-debounced type-ahead can have a slow earlier
   // list_users land after a faster later one, painting stale results under the
@@ -182,41 +220,72 @@ function UsersSection({ meId }: { meId: string }) {
   const refresh = useCallback((q = search) => {
     const token = ++reqTokenRef.current;
     invoke<UserRow[]>("list_users", { search: q })
-      .then((rows) => { if (token === reqTokenRef.current) setUsers(rows); })
-      .catch((e) => { if (token === reqTokenRef.current) toast({ title: "用户列表失败", description: String(e), tone: "error" }); });
+      .then((rows) => { if (mountedRef.current && token === reqTokenRef.current) setUsers(rows); })
+      .catch((e) => {
+        if (mountedRef.current && token === reqTokenRef.current) {
+          toast({ title: "用户列表失败", description: String(e), tone: "error" });
+        }
+      });
   }, [search]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqTokenRef.current += 1;
+      updatingIdsRef.current = new Set();
+    };
+  }, []);
 
   useEffect(() => {
     const t = setTimeout(() => refresh(search), 200);
     return () => clearTimeout(t);
   }, [search, refresh]);
 
+  const setUserUpdating = (userId: string, active: boolean) => {
+    const next = new Set(updatingIdsRef.current);
+    if (active) next.add(userId);
+    else next.delete(userId);
+    updatingIdsRef.current = next;
+    if (mountedRef.current) setUpdatingIds(next);
+  };
+
   const toggle = async (u: UserRow) => {
+    if (updatingIdsRef.current.has(u.id)) return;
     const next = !u.is_admin;
     if (!next && u.id === meId) {
       if (!confirm("你正在取消自己的管理员权限。继续？")) return;
     }
-    setUpdating(u.id);
+    setUserUpdating(u.id, true);
     try {
       await invoke("set_user_admin", { userId: u.id, isAdmin: next });
-      toast({ title: next ? `${u.nickname} 已设为管理员` : `${u.nickname} 已撤销管理员`, tone: "info" });
-      refresh();
+      if (mountedRef.current) {
+        toast({ title: next ? `${u.nickname} 已设为管理员` : `${u.nickname} 已撤销管理员`, tone: "info" });
+        refresh();
+      }
     } catch (e: any) {
-      toast({ title: "更新失败", description: String(e), tone: "error" });
-    } finally { setUpdating(null); }
+      if (mountedRef.current) toast({ title: "更新失败", description: String(e), tone: "error" });
+    } finally {
+      setUserUpdating(u.id, false);
+    }
   };
 
   const removeUser = async (u: UserRow) => {
     if (u.id === meId) { toast({ title: "不能删自己", tone: "warn" }); return; }
+    if (updatingIdsRef.current.has(u.id)) return;
     if (!confirm(`确定彻底删除用户「${u.nickname}」吗？此操作不可撤销。`)) return;
-    setUpdating(u.id);
+    setUserUpdating(u.id, true);
     try {
       await invoke("delete_user", { userId: u.id });
-      toast({ title: `已删除 ${u.nickname}`, tone: "success" });
-      refresh();
+      if (mountedRef.current) {
+        toast({ title: `已删除 ${u.nickname}`, tone: "success" });
+        refresh();
+      }
     } catch (e: any) {
-      toast({ title: "删除失败", description: String(e), tone: "error" });
-    } finally { setUpdating(null); }
+      if (mountedRef.current) toast({ title: "删除失败", description: String(e), tone: "error" });
+    } finally {
+      setUserUpdating(u.id, false);
+    }
   };
 
   return (
@@ -252,7 +321,7 @@ function UsersSection({ meId }: { meId: string }) {
               <Button
                 size="xs"
                 variant={u.is_admin ? "ghost" : "secondary"}
-                loading={updating === u.id}
+                loading={updatingIds.has(u.id)}
                 leftIcon={u.is_admin ? <ShieldOff className="h-3 w-3" /> : <Crown className="h-3 w-3" />}
                 onClick={() => toggle(u)}
               >
@@ -261,7 +330,7 @@ function UsersSection({ meId }: { meId: string }) {
               <button
                 type="button"
                 onClick={() => removeUser(u)}
-                disabled={u.id === meId || updating === u.id}
+                disabled={u.id === meId || updatingIds.has(u.id)}
                 className="h-7 w-7 grid place-items-center rounded-sm text-ink-faint hover:bg-error-soft hover:text-error transition disabled:opacity-30 disabled:cursor-not-allowed"
                 aria-label={`删除 ${u.nickname}`}
                 title={u.id === meId ? "不能删自己" : `删除 ${u.nickname}`}
@@ -281,11 +350,26 @@ function UsersSection({ meId }: { meId: string }) {
 function RequirementDeleteSection() {
   const [reqInput, setReqInput] = useState("");
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const opTokenRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      opTokenRef.current += 1;
+    };
+  }, []);
 
   const removeOne = async () => {
+    if (busyRef.current) return;
     const id = reqInput.trim();
     if (!id) return;
     if (!confirm(`确定彻底删除需求「${id}」吗？此操作不可撤销。`)) return;
+    const token = ++opTokenRef.current;
+    const isCurrent = () => mountedRef.current && opTokenRef.current === token;
+    busyRef.current = true;
     setBusy(true);
     try {
       // Accept either raw id (uuid hex) or a code; the backend command takes id
@@ -294,16 +378,27 @@ function RequirementDeleteSection() {
       if (!/^[a-f0-9]{20,}$/i.test(id)) {
         // looks like a code, e.g. DEMO-001 — resolve via list_my
         const all = await invoke<any[]>("list_my", { mine: true, assignedToMe: true });
+        if (!isCurrent()) return;
         const match = all.find((r) => r.code === id);
-        if (!match) { toast({ title: `找不到 code 为 ${id} 的需求`, tone: "error" }); setBusy(false); return; }
+        if (!match) {
+          if (isCurrent()) toast({ title: `找不到 code 为 ${id} 的需求`, tone: "error" });
+          return;
+        }
         realId = match.id;
       }
       await invoke("delete_requirement", { reqId: realId });
-      toast({ title: "已删除", tone: "success" });
-      setReqInput("");
+      if (isCurrent()) {
+        toast({ title: "已删除", tone: "success" });
+        setReqInput("");
+      }
     } catch (e: any) {
-      toast({ title: "删除失败", description: String(e), tone: "error" });
-    } finally { setBusy(false); }
+      if (isCurrent()) toast({ title: "删除失败", description: String(e), tone: "error" });
+    } finally {
+      if (opTokenRef.current === token) {
+        busyRef.current = false;
+        if (mountedRef.current) setBusy(false);
+      }
+    }
   };
 
   return (

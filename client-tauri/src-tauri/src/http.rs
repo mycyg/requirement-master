@@ -11,7 +11,10 @@ use std::sync::Arc;
 
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
-use reqwest::{header::{HeaderMap, HeaderName, HeaderValue}, Client, ClientBuilder, RequestBuilder};
+use reqwest::{
+    header::{HeaderMap, HeaderName, HeaderValue},
+    Client, ClientBuilder, RequestBuilder,
+};
 
 use crate::config::ConfigState;
 
@@ -21,7 +24,10 @@ fn build() -> Client {
     ClientBuilder::new()
         .cookie_store(true)
         .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(120))
+        // No total request timeout: large LAN downloads can legitimately run
+        // longer than two minutes. Keep an idle read timeout so a stalled
+        // socket still fails instead of hanging forever.
+        .read_timeout(std::time::Duration::from_secs(120))
         .user_agent(concat!("yqgl-client/", env!("CARGO_PKG_VERSION")))
         .pool_max_idle_per_host(8)
         .build()
@@ -81,6 +87,11 @@ pub fn base_url(state: &ConfigState) -> String {
 
 pub fn url(state: &ConfigState, path: &str) -> String {
     let base = base_url(state);
+    url_from_base(&base, path)
+}
+
+pub fn url_from_base(base: &str, path: &str) -> String {
+    let base = base.trim_end_matches('/');
     if path.starts_with('/') {
         format!("{base}{path}")
     } else {

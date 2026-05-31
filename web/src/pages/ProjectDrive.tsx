@@ -5,6 +5,7 @@ import {
   Folder, FolderInput, Grid3X3, HardDrive, List, Loader2, MessageSquare, MoreHorizontal, Plus, RotateCcw,
   Scissors, Search, Send, Square, Trash2, UploadCloud, X, Mic2,
 } from "lucide-react";
+import { Modal } from "@yqgl/shared";
 import { api } from "@/lib/api";
 import type { DriveComment, DriveItem, DriveList, DrivePreview, DriveTreeNode, Project } from "@/lib/types";
 
@@ -12,6 +13,8 @@ const CHUNK_SIZE = 5 * 1024 * 1024;
 
 type ViewMode = "list" | "grid" | "tree";
 type ClipState = { mode: "copy" | "cut"; itemIds: string[] } | null;
+type ViewActionLane = "busy" | "comment";
+type ViewActionGuard = (() => boolean) & { owns: () => boolean };
 
 function sizeLabel(bytes?: number | null): string {
   if (bytes == null) return "-";
@@ -79,23 +82,65 @@ export function ProjectDrive({ explicitProjectId }: { explicitProjectId?: string
   const [clipboard, setClipboard] = useState<ClipState>(null);
   const [preview, setPreview] = useState<DrivePreview | null>(null);
   const [htmlRender, setHtmlRender] = useState(false);
-  const [busy, setBusy] = useState<string | null>(null);
+  const [busy, setBusyState] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
   const [comments, setComments] = useState<DriveComment[]>([]);
   const [commentText, setCommentText] = useState("");
   const [commentBusy, setCommentBusy] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const viewKeyRef = useRef("");
+  const busyRef = useRef<string | null>(null);
+  const uploadBusyRef = useRef(false);
+  const commentBusyRef = useRef(false);
+  const uploadTokenRef = useRef(0);
+  const busyActionTokenRef = useRef(0);
+  const commentActionTokenRef = useRef(0);
+  const previewOpenRef = useRef(false);
+  previewOpenRef.current = !!preview;
+
+  const setBusy = useCallback((value: string | null) => {
+    busyRef.current = value;
+    setBusyState(value);
+  }, []);
 
   const selectedItems = useMemo(
     () => drive?.items.filter((item) => selected.includes(item.id)) ?? [],
     [drive, selected],
   );
   const flatTree = useMemo(() => flattenTree(tree), [tree]);
+  const viewKey = `${projectId}|${parentId ?? ""}|${search}|${trash ? "trash" : "live"}`;
+  viewKeyRef.current = viewKey;
 
   // Monotonic counter so a late-arriving stale `reload()` (e.g. user
   // typed in search, fired reload, then typed more before the first
   // resolved) can't overwrite a newer one's state.
   const reloadTokenRef = useRef(0);
+  useEffect(() => {
+    reloadTokenRef.current++;
+    uploadTokenRef.current++;
+    busyActionTokenRef.current++;
+    commentActionTokenRef.current++;
+    uploadBusyRef.current = false;
+    commentBusyRef.current = false;
+    setProject(null);
+    setDrive(null);
+    setTree([]);
+    setParentId(null);
+    setSearch("");
+    setTrash(false);
+    setSelected([]);
+    setClipboard(null);
+    setPreview(null);
+    setHtmlRender(false);
+    setBusy(null);
+    setErr(null);
+    setRenaming(null);
+    setComments([]);
+    setCommentText("");
+    setCommentBusy(false);
+  }, [projectId]);
+
   const reload = useCallback(async () => {
     if (!projectId) return;
     const myToken = ++reloadTokenRef.current;
@@ -113,23 +158,51 @@ export function ProjectDrive({ explicitProjectId }: { explicitProjectId?: string
       const nextComments = await api.listDriveComments(projectId, trash ? null : parentId);
       if (myToken !== reloadTokenRef.current) return;
       setComments(nextComments);
+      setErr(null);
     } catch (e: any) {
       if (myToken === reloadTokenRef.current) setErr(String(e));
     }
   }, [projectId, parentId, search, trash]);
 
+  const beginViewAction = (lane: ViewActionLane = "busy") => {
+    const key = viewKeyRef.current;
+    const ref = lane === "comment" ? commentActionTokenRef : busyActionTokenRef;
+    const token = ++ref.current;
+    const guard = (() => ref.current === token && viewKeyRef.current === key) as ViewActionGuard;
+    guard.owns = () => ref.current === token;
+    return guard;
+  };
+
+  const hasDriveAction = () => busyRef.current !== null || uploadBusyRef.current;
+
+  const resetFolderCommentState = useCallback(() => {
+    reloadTokenRef.current++;
+    commentActionTokenRef.current++;
+    commentBusyRef.current = false;
+    setComments([]);
+    setCommentText("");
+    setCommentBusy(false);
+  }, []);
+
   const submitComment = async () => {
-    if (!projectId || !commentText.trim() || trash) return;
+    if (!projectId || !commentText.trim() || trash || commentBusyRef.current) return;
+    commentBusyRef.current = true;
+    const isCurrent = beginViewAction("comment");
     setCommentBusy(true);
     setErr(null);
     try {
       const comment = await api.addDriveComment(projectId, parentId, commentText.trim());
-      setComments((xs) => [comment, ...xs]);
-      setCommentText("");
+      if (isCurrent()) {
+        setComments((xs) => [comment, ...xs]);
+        setCommentText("");
+      }
     } catch (e: any) {
-      setErr(String(e));
+      if (isCurrent()) setErr(String(e));
     } finally {
-      setCommentBusy(false);
+      if (isCurrent.owns()) {
+        commentBusyRef.current = false;
+        setCommentBusy(false);
+      }
     }
   };
 
@@ -138,8 +211,14 @@ export function ProjectDrive({ explicitProjectId }: { explicitProjectId?: string
   }, [reload]);
 
   const openFolder = (id: string | null) => {
+    resetFolderCommentState();
     setTrash(false);
     setParentId(id);
+  };
+
+  const toggleTrashView = () => {
+    resetFolderCommentState();
+    setTrash((v) => !v);
   };
 
   const toggleSelected = (id: string) => {
@@ -147,70 +226,85 @@ export function ProjectDrive({ explicitProjectId }: { explicitProjectId?: string
   };
 
   const createFolder = async () => {
+    if (hasDriveAction()) return;
     const name = window.prompt("新文件夹叫什么？", "新文件夹");
     if (!name?.trim() || !projectId) return;
+    const isCurrent = beginViewAction();
     setBusy("新建文件夹");
     try {
       await api.createDriveFolder(projectId, { name: name.trim(), parent_id: parentId });
-      await reload();
+      if (isCurrent()) await reload();
     } catch (e: any) {
-      setErr(String(e));
+      if (isCurrent()) setErr(String(e));
     } finally {
-      setBusy(null);
+      if (isCurrent.owns()) setBusy(null);
     }
   };
 
   const uploadFiles = async (files: FileList | File[]) => {
-    if (!projectId || trash) return;
+    if (!projectId || trash || hasDriveAction()) return;
+    uploadBusyRef.current = true;
+    const uploadToken = ++uploadTokenRef.current;
+    const uploadViewKey = viewKeyRef.current;
+    const isCurrentUpload = () => uploadTokenRef.current === uploadToken && viewKeyRef.current === uploadViewKey;
     setErr(null);
-    for (const file of Array.from(files)) {
-      if (file.size <= 0) {
-        setErr(`空文件先放过它：${file.name}`);
-        continue;
-      }
-      setBusy(`上传 ${file.name}`);
-      try {
-        let conflict: "cancel" | "replace" | "rename" = "cancel";
-        let existingId: string | null = null;
-        let init = await api.initDriveUpload(projectId, {
-          filename: file.name,
-          total_size: file.size,
-          total_chunks: Math.max(1, Math.ceil(file.size / CHUNK_SIZE)),
-          mime: file.type || null,
-          parent_id: parentId,
-          conflict,
-        });
-        if (init.conflict === "name_exists") {
-          const choice = window.prompt(
-            `同名文件已经在这里蹲着了：${file.name}\n输入 r 替换，n 存为新名称，c 取消。`,
-            "n",
-          );
-          if (!choice || choice.toLowerCase().startsWith("c")) continue;
-          conflict = choice.toLowerCase().startsWith("r") ? "replace" : "rename";
-          existingId = init.existing_item?.id ?? null;
-          init = await api.initDriveUpload(projectId, {
+    try {
+      for (const file of Array.from(files)) {
+        if (file.size <= 0) {
+          if (isCurrentUpload()) setErr(`空文件先放过它：${file.name}`);
+          continue;
+        }
+        if (isCurrentUpload()) setBusy(`上传 ${file.name}`);
+        try {
+          let conflict: "cancel" | "replace" | "rename" = "cancel";
+          let existingId: string | null = null;
+          let init = await api.initDriveUpload(projectId, {
             filename: file.name,
             total_size: file.size,
             total_chunks: Math.max(1, Math.ceil(file.size / CHUNK_SIZE)),
             mime: file.type || null,
             parent_id: parentId,
             conflict,
-            existing_item_id: existingId,
           });
+          if (init.conflict === "name_exists") {
+            const choice = window.prompt(
+              `同名文件已经在这里蹲着了：${file.name}\n输入 r 替换，n 存为新名称，c 取消。`,
+              "n",
+            );
+            if (!choice || choice.toLowerCase().startsWith("c")) continue;
+            conflict = choice.toLowerCase().startsWith("r") ? "replace" : "rename";
+            existingId = init.existing_item?.id ?? null;
+            init = await api.initDriveUpload(projectId, {
+              filename: file.name,
+              total_size: file.size,
+              total_chunks: Math.max(1, Math.ceil(file.size / CHUNK_SIZE)),
+              mime: file.type || null,
+              parent_id: parentId,
+              conflict,
+              existing_item_id: existingId,
+            });
+          }
+          if (!init.upload_id) continue;
+          for (let idx = 0; idx < Math.max(1, Math.ceil(file.size / init.chunk_size)); idx += 1) {
+            await api.uploadDriveChunk(projectId, init.upload_id, idx, file.slice(idx * init.chunk_size, Math.min(file.size, (idx + 1) * init.chunk_size)));
+          }
+          await api.finalizeDriveUpload(projectId, init.upload_id);
+        } catch (e: any) {
+          if (isCurrentUpload()) setErr(String(e));
+          break;
+        } finally {
+          if (isCurrentUpload()) setBusy(null);
         }
-        if (!init.upload_id) continue;
-        for (let idx = 0; idx < Math.max(1, Math.ceil(file.size / init.chunk_size)); idx += 1) {
-          await api.uploadDriveChunk(projectId, init.upload_id, idx, file.slice(idx * init.chunk_size, Math.min(file.size, (idx + 1) * init.chunk_size)));
-        }
-        await api.finalizeDriveUpload(projectId, init.upload_id);
-      } catch (e: any) {
-        setErr(String(e));
-        break;
-      } finally {
+      }
+      if (isCurrentUpload()) {
+        await reload();
+      }
+    } finally {
+      if (uploadTokenRef.current === uploadToken) {
+        uploadBusyRef.current = false;
         setBusy(null);
       }
     }
-    await reload();
   };
 
   const previewItem = async (item: DriveItem) => {
@@ -218,26 +312,32 @@ export function ProjectDrive({ explicitProjectId }: { explicitProjectId?: string
       openFolder(item.id);
       return;
     }
+    if (hasDriveAction()) return;
+    const isCurrent = beginViewAction();
     setBusy("读取预览");
     setHtmlRender(false);
     try {
-      setPreview(await api.previewDriveItem(item.id));
+      const nextPreview = await api.previewDriveItem(item.id);
+      if (isCurrent()) setPreview(nextPreview);
     } catch (e: any) {
-      setErr(String(e));
+      if (isCurrent()) setErr(String(e));
     } finally {
-      setBusy(null);
+      if (isCurrent.owns()) setBusy(null);
     }
   };
 
   const downloadSelected = async () => {
+    if (hasDriveAction()) return;
     if (selectedItems.length === 1 && selectedItems[0].kind === "file") {
       window.open(api.driveDownloadUrl(selectedItems[0].id), "_blank");
       return;
     }
     if (!selectedItems.length) return;
+    const isCurrent = beginViewAction();
     setBusy("打包下载");
     try {
       const blob = await api.bulkDownloadDrive(selected);
+      if (!isCurrent()) return;
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -250,40 +350,45 @@ export function ProjectDrive({ explicitProjectId }: { explicitProjectId?: string
       a.remove();
       URL.revokeObjectURL(url);
     } catch (e: any) {
-      setErr(String(e));
+      if (isCurrent()) setErr(String(e));
     } finally {
-      setBusy(null);
+      if (isCurrent.owns()) setBusy(null);
     }
   };
 
   const deleteSelected = async () => {
-    if (!selected.length) return;
+    if (!selected.length || hasDriveAction()) return;
     if (!window.confirm(`确定把选中的 ${selected.length} 项放到回收站？`)) return;
+    const isCurrent = beginViewAction();
     setBusy("丢进回收站");
     try {
       await api.bulkDeleteDriveItems(selected);
-      await reload();
+      if (isCurrent()) await reload();
     } catch (e: any) {
-      setErr(String(e));
+      if (isCurrent()) setErr(String(e));
     } finally {
-      setBusy(null);
+      if (isCurrent.owns()) setBusy(null);
     }
   };
 
   const restoreSelected = async () => {
+    if (!selected.length) return;
+    if (hasDriveAction()) return;
+    const isCurrent = beginViewAction();
     setBusy("恢复文件");
     try {
-      for (const id of selected) await api.restoreDriveItem(id);
-      await reload();
+      await api.bulkRestoreDriveItems(selected);
+      if (isCurrent()) await reload();
     } catch (e: any) {
-      setErr(String(e));
+      if (isCurrent()) setErr(String(e));
     } finally {
-      setBusy(null);
+      if (isCurrent.owns()) setBusy(null);
     }
   };
 
   const paste = async () => {
-    if (!clipboard || !projectId || trash) return;
+    if (!clipboard || !projectId || trash || hasDriveAction()) return;
+    const isCurrent = beginViewAction();
     setBusy(clipboard.mode === "copy" ? "复制中" : "移动中");
     try {
       await api.pasteDriveItems(projectId, {
@@ -291,50 +396,57 @@ export function ProjectDrive({ explicitProjectId }: { explicitProjectId?: string
         target_parent_id: parentId,
         mode: clipboard.mode,
       });
-      if (clipboard.mode === "cut") setClipboard(null);
-      await reload();
+      if (isCurrent()) {
+        if (clipboard.mode === "cut") setClipboard(null);
+        await reload();
+      }
     } catch (e: any) {
-      setErr(String(e));
+      if (isCurrent()) setErr(String(e));
     } finally {
-      setBusy(null);
+      if (isCurrent.owns()) setBusy(null);
     }
   };
 
   const undo = async () => {
-    if (!projectId) return;
+    if (!projectId || hasDriveAction()) return;
+    const isCurrent = beginViewAction();
     setBusy("撤回");
     try {
       await api.undoDrive(projectId);
-      await reload();
+      if (isCurrent()) await reload();
     } catch (e: any) {
-      setErr(String(e));
+      if (isCurrent()) setErr(String(e));
     } finally {
-      setBusy(null);
+      if (isCurrent.owns()) setBusy(null);
     }
   };
 
   const commitRename = async () => {
-    if (!renaming) return;
+    if (!renaming || hasDriveAction()) return;
     const target = drive?.items.find((item) => item.id === renaming.id);
     if (!target || target.name === renaming.name.trim()) {
       setRenaming(null);
       return;
     }
+    const isCurrent = beginViewAction();
     setBusy("重命名");
     try {
       await api.patchDriveItem(renaming.id, { name: renaming.name.trim() });
-      setRenaming(null);
-      await reload();
+      if (isCurrent()) {
+        setRenaming(null);
+        await reload();
+      }
     } catch (e: any) {
-      setErr(String(e));
+      if (isCurrent()) setErr(String(e));
     } finally {
-      setBusy(null);
+      if (isCurrent.owns()) setBusy(null);
     }
   };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement | null;
+      if (previewOpenRef.current || el?.closest('[role="dialog"]')) return;
       if (el?.tagName === "INPUT" || el?.tagName === "TEXTAREA" || el?.isContentEditable) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c" && selected.length) {
         e.preventDefault(); setClipboard({ mode: "copy", itemIds: selected });
@@ -364,7 +476,7 @@ export function ProjectDrive({ explicitProjectId }: { explicitProjectId?: string
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [selected, clipboard, parentId, projectId, trash, drive]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [selected, clipboard, parentId, projectId, search, trash, drive]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!projectId) return <main className="narrow-container text-stone-500">先选个项目，网盘才知道该在哪儿安家。</main>;
 
@@ -374,6 +486,7 @@ export function ProjectDrive({ explicitProjectId }: { explicitProjectId?: string
       onDragOver={(e) => e.preventDefault()}
       onDrop={(e) => {
         e.preventDefault();
+        if (hasDriveAction()) return;
         if (e.dataTransfer.files.length) uploadFiles(e.dataTransfer.files);
       }}
     >
@@ -395,11 +508,11 @@ export function ProjectDrive({ explicitProjectId }: { explicitProjectId?: string
           </div>
         </div>
         <div className="flex flex-wrap gap-2">
-          <button className="button-secondary min-h-9 px-3 py-1.5 text-xs" onClick={() => setTrash((v) => !v)}>
+          <button className="button-secondary min-h-9 px-3 py-1.5 text-xs" onClick={toggleTrashView}>
             {trash ? <Folder className="h-4 w-4" /> : <Trash2 className="h-4 w-4" />}
             {trash ? "返回网盘" : "回收站"}
           </button>
-          <button className="button-secondary min-h-9 px-3 py-1.5 text-xs" onClick={undo}>
+          <button className="button-secondary min-h-9 px-3 py-1.5 text-xs" disabled={!!busy} onClick={undo}>
             <RotateCcw className="h-4 w-4" />
             撤回
           </button>
@@ -447,15 +560,31 @@ export function ProjectDrive({ explicitProjectId }: { explicitProjectId?: string
               <div className="flex flex-wrap gap-2">
                 {!trash && (
                   <>
-                    <button className="button-secondary min-h-9 px-3 py-1.5 text-xs" onClick={createFolder}>
+                    <button className="button-secondary min-h-9 px-3 py-1.5 text-xs" disabled={!!busy} onClick={createFolder}>
                       <Plus className="h-4 w-4" />
                       新建文件夹
                     </button>
-                    <label className="button-primary min-h-9 cursor-pointer px-3 py-1.5 text-xs">
+                    <button
+                      type="button"
+                      className="button-primary min-h-9 px-3 py-1.5 text-xs"
+                      disabled={!!busy}
+                      onClick={() => fileInputRef.current?.click()}
+                    >
                       <UploadCloud className="h-4 w-4" />
                       上传
-                      <input className="hidden" type="file" multiple onChange={(e) => e.target.files && uploadFiles(e.target.files)} />
-                    </label>
+                    </button>
+                    <input
+                      ref={fileInputRef}
+                      className="hidden"
+                      type="file"
+                      multiple
+                      aria-label="上传项目网盘文件"
+                      onChange={(e) => {
+                        const files = e.target.files;
+                        if (files) uploadFiles(files);
+                        e.currentTarget.value = "";
+                      }}
+                    />
                   </>
                 )}
                 {!trash && (
@@ -468,23 +597,23 @@ export function ProjectDrive({ explicitProjectId }: { explicitProjectId?: string
                       <Scissors className="h-4 w-4" />
                       剪切
                     </button>
-                    <button className="button-secondary min-h-9 px-3 py-1.5 text-xs" disabled={!clipboard} onClick={paste}>
+                    <button className="button-secondary min-h-9 px-3 py-1.5 text-xs" disabled={!clipboard || !!busy} onClick={paste}>
                       <Clipboard className="h-4 w-4" />
                       粘贴
                     </button>
-                    <button className="button-secondary min-h-9 px-3 py-1.5 text-xs" disabled={!selected.length} onClick={downloadSelected}>
+                    <button className="button-secondary min-h-9 px-3 py-1.5 text-xs" disabled={!selected.length || !!busy} onClick={downloadSelected}>
                       <Download className="h-4 w-4" />
                       下载
                     </button>
                   </>
                 )}
                 {trash ? (
-                  <button className="button-secondary min-h-9 px-3 py-1.5 text-xs" disabled={!selected.length} onClick={restoreSelected}>
+                  <button className="button-secondary min-h-9 px-3 py-1.5 text-xs" disabled={!selected.length || !!busy} onClick={restoreSelected}>
                     <ArchiveRestore className="h-4 w-4" />
                     恢复
                   </button>
                 ) : (
-                  <button className="button-danger min-h-9 px-3 py-1.5 text-xs" disabled={!selected.length} onClick={deleteSelected}>
+                  <button className="button-danger min-h-9 px-3 py-1.5 text-xs" disabled={!selected.length || !!busy} onClick={deleteSelected}>
                     <Trash2 className="h-4 w-4" />
                     删除
                   </button>
@@ -682,14 +811,15 @@ export function ProjectDrive({ explicitProjectId }: { explicitProjectId?: string
       )}
 
       {preview && (
-        <div className="fixed inset-0 z-50 grid place-items-center bg-stone-950/45 p-4 backdrop-blur-sm" role="dialog" aria-modal="true">
-          <div className="paper-surface flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden">
-            <div className="flex items-center justify-between gap-3 border-b border-stone-200/80 px-4 py-3">
-              <div className="min-w-0">
-                <div className="truncate text-sm font-semibold text-stone-950">{preview.name}</div>
-                <div className="text-xs text-stone-500">{preview.preview_type} · {preview.version_no ? `v${preview.version_no}` : "v?"}</div>
-              </div>
-              <div className="flex gap-2">
+        <Modal
+          open={!!preview}
+          onClose={() => setPreview(null)}
+          size="xl"
+          title={preview.name}
+          description={`${preview.preview_type} · ${preview.version_no ? `v${preview.version_no}` : "v?"}`}
+          className="max-h-[90vh] overflow-hidden"
+        >
+            <div className="flex justify-end gap-2 pb-3">
                 {preview.preview_type === "html" && (
                   <button className="button-secondary min-h-8 px-2.5 py-1 text-xs" onClick={() => setHtmlRender((v) => !v)}>
                     {htmlRender ? "看源码" : "沙盒预览"}
@@ -702,17 +832,15 @@ export function ProjectDrive({ explicitProjectId }: { explicitProjectId?: string
                 <button className="button-ghost min-h-8 w-8 px-0" onClick={() => setPreview(null)} aria-label="关闭预览">
                   <X className="h-4 w-4" />
                 </button>
-              </div>
             </div>
-            <div className="min-h-[60vh] overflow-auto bg-[#fffdf8] p-4 scrollbar-thin-warm">
+            <div className="min-h-[60vh] overflow-auto bg-[var(--surface)] p-4 scrollbar-thin-warm">
               {preview.preview_type === "pdf" && preview.render_url && <iframe title={preview.name} src={preview.render_url} className="h-[72vh] w-full rounded-md border border-stone-200" />}
               {preview.preview_type === "html" && htmlRender && preview.render_url && <iframe title={preview.name} src={preview.render_url} sandbox="" className="h-[72vh] w-full rounded-md border border-stone-200 bg-white" />}
               {(preview.preview_type === "code" || preview.preview_type === "markdown" || (preview.preview_type === "html" && !htmlRender) || preview.preview_type === "unsupported") && (
                 <pre className="whitespace-pre-wrap break-words rounded-md border border-stone-200 bg-stone-950 p-4 text-xs leading-5 text-stone-100">{preview.content || "（文件没有可预览内容）"}</pre>
               )}
             </div>
-          </div>
-        </div>
+        </Modal>
       )}
     </main>
   );

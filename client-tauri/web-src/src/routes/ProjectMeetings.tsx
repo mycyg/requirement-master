@@ -39,6 +39,24 @@ const finalizeUpload = (pid: string, uid: string) =>
 const confirmInsight = (id: string) => clientJson<MeetingInsight>(`/api/meeting-insights/${id}/confirm`, { method: "POST" });
 const dismissInsight = (id: string) => clientJson<MeetingInsight>(`/api/meeting-insights/${id}/dismiss`, { method: "POST" });
 
+type MeetingUploadEvent = { projectId: string; opId: string | null; completedMeeting?: Meeting };
+type MeetingUploadListener = (event: MeetingUploadEvent) => void;
+
+const activeMeetingUploads = new Map<string, string>();
+const activeMeetingUploadListeners = new Set<MeetingUploadListener>();
+
+function setActiveMeetingUpload(projectId: string, opId: string | null, completedMeeting?: Meeting) {
+  if (opId) activeMeetingUploads.set(projectId, opId);
+  else activeMeetingUploads.delete(projectId);
+  const event = { projectId, opId, completedMeeting };
+  activeMeetingUploadListeners.forEach((listener) => listener(event));
+}
+
+function subscribeActiveMeetingUploads(listener: MeetingUploadListener) {
+  activeMeetingUploadListeners.add(listener);
+  return () => activeMeetingUploadListeners.delete(listener);
+}
+
 export function ProjectMeetings() {
   const { projectId = "" } = useParams<{ projectId: string }>();
   const nav = useNavigate();
@@ -49,6 +67,16 @@ export function ProjectMeetings() {
   const [title, setTitle] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const uploadBusyRef = useRef(false);
+  const activeUploadOpRef = useRef<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const actionBusyRef = useRef(false);
+  const actionTokenRef = useRef(0);
+  const projectIdRef = useRef(projectId);
+  const activeMeetingRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const selectionTokenRef = useRef(0);
+  const uploadFocusTokenRef = useRef<number | null>(null);
 
   const loadTokenRef = useRef(0);
   const load = useCallback(async () => {
@@ -58,7 +86,7 @@ export function ProjectMeetings() {
       invoke<Project[]>("list_my_projects"),
       listMeetings(projectId),
     ]);
-    if (token !== loadTokenRef.current) return;
+    if (!mountedRef.current || token !== loadTokenRef.current || projectIdRef.current !== projectId) return;
     setProject(projects.find((p) => p.id === projectId) ?? null);
     setMeetings(rows);
     setActive((current) => {
@@ -67,12 +95,95 @@ export function ProjectMeetings() {
     });
   }, [projectId]);
 
-  useEffect(() => { load().catch((e) => setErr(String(e))); }, [load]);
+  const mergeMeetingDetail = useCallback((meeting: Meeting) => {
+    setMeetings((rows) => {
+      if (!rows) return [meeting];
+      if (rows.some((item) => item.id === meeting.id)) {
+        return rows.map((item) => item.id === meeting.id ? meeting : item);
+      }
+      return [meeting, ...rows];
+    });
+  }, []);
+
+  const applyMeetingDetail = useCallback((meeting: Meeting) => {
+    activeMeetingRef.current = meeting.id;
+    setActive(meeting);
+    mergeMeetingDetail(meeting);
+  }, [mergeMeetingDetail]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadTokenRef.current++;
+      actionTokenRef.current++;
+    };
+  }, []);
+
+  useEffect(() => {
+    activeMeetingRef.current = active?.id ?? null;
+  }, [active?.id]);
+
+  const applyActiveMeetingUpload = useCallback((event?: MeetingUploadEvent) => {
+    const activeOp = activeMeetingUploads.get(projectIdRef.current) ?? null;
+    activeUploadOpRef.current = activeOp;
+    uploadBusyRef.current = !!activeOp;
+    if (activeOp) setBusy((current) => current || "上传中");
+    else setBusy((current) => current === "上传中" ? null : current);
+    if (event?.projectId === projectIdRef.current && event.completedMeeting) {
+      const focusToken = uploadFocusTokenRef.current ?? 0;
+      if (selectionTokenRef.current === focusToken || activeMeetingRef.current === event.completedMeeting.id) {
+        applyMeetingDetail(event.completedMeeting);
+      } else {
+        mergeMeetingDetail(event.completedMeeting);
+      }
+    }
+  }, [applyMeetingDetail, mergeMeetingDetail]);
+
+  useEffect(() => {
+    projectIdRef.current = projectId;
+    activeMeetingRef.current = null;
+    loadTokenRef.current++;
+    actionTokenRef.current++;
+    const activeUploadOp = activeMeetingUploads.get(projectId) ?? null;
+    activeUploadOpRef.current = activeUploadOp;
+    uploadBusyRef.current = !!activeUploadOp;
+    actionBusyRef.current = false;
+    setProject(null);
+    setMeetings(null);
+    setActive(null);
+    setJob(null);
+    setErr(null);
+    setBusy(activeUploadOp ? "上传中" : null);
+    setTitle("");
+  }, [projectId]);
+
+  useEffect(() => {
+    applyActiveMeetingUpload();
+    return subscribeActiveMeetingUploads(applyActiveMeetingUpload);
+  }, [applyActiveMeetingUpload]);
+
+  const guardedLoad = useCallback(() => {
+    const activeProjectId = projectId;
+    return load().catch((e) => {
+      if (mountedRef.current && projectIdRef.current === activeProjectId) setErr(String(e));
+    });
+  }, [load, projectId]);
+
+  useEffect(() => { guardedLoad(); }, [guardedLoad]);
 
   // Poll the background job while a meeting is processing (ASR + LLM analysis).
   useEffect(() => {
-    if (!active?.job_id || active.status !== "processing") { setJob(null); return; }
+    if (!active?.job_id) { setJob(null); return; }
     let alive = true;
+    setJob(null);
+    if (active.status === "failed") {
+      getJob(active.job_id)
+        .then((next) => { if (alive) setJob(next); })
+        .catch(() => { if (alive) setJob(null); });
+      return () => { alive = false; };
+    }
+    if (active.status !== "processing") { setJob(null); return; }
     const tick = async () => {
       try {
         const next = await getJob(active.job_id!);
@@ -87,12 +198,21 @@ export function ProjectMeetings() {
   }, [active?.job_id, active?.status, load]);
 
   const upload = async (file: File) => {
-    if (!projectId || file.size <= 0) return;
+    const activeProjectId = projectId;
+    if (!activeProjectId || file.size <= 0 || uploadBusyRef.current || activeMeetingUploads.has(activeProjectId)) return;
+    const opId = newOperationId("meeting-upload");
+    const uploadSelectionToken = selectionTokenRef.current;
+    uploadFocusTokenRef.current = uploadSelectionToken;
+    activeUploadOpRef.current = opId;
+    uploadBusyRef.current = true;
+    setActiveMeetingUpload(activeProjectId, opId);
     setBusy(`上传 ${file.name}`);
     setErr(null);
+    const isCurrentUpload = () => mountedRef.current && projectIdRef.current === activeProjectId && activeMeetingUploads.get(activeProjectId) === opId;
+    let completedMeeting: Meeting | undefined;
     try {
       const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
-      const init = await initUpload(projectId, {
+      const init = await initUpload(activeProjectId, {
         filename: file.name,
         total_size: file.size,
         total_chunks: totalChunks,
@@ -100,42 +220,97 @@ export function ProjectMeetings() {
         title: title.trim() || file.name.replace(/\.[^.]+$/, ""),
       });
       for (let idx = 0; idx < totalChunks; idx += 1) {
-        await putChunk(projectId, init.upload_id, idx, file.slice(idx * CHUNK_SIZE, Math.min(file.size, (idx + 1) * CHUNK_SIZE)));
+        await putChunk(activeProjectId, init.upload_id, idx, file.slice(idx * CHUNK_SIZE, Math.min(file.size, (idx + 1) * CHUNK_SIZE)));
       }
-      const meeting = await finalizeUpload(projectId, init.upload_id);
+      const meeting = await finalizeUpload(activeProjectId, init.upload_id);
+      completedMeeting = meeting;
+      if (!isCurrentUpload()) return;
       setTitle("");
-      setActive(meeting);
+      if (selectionTokenRef.current === uploadSelectionToken || activeMeetingRef.current === meeting.id) applyMeetingDetail(meeting);
+      else mergeMeetingDetail(meeting);
       await load();
+      if (isCurrentUpload()) {
+        if (activeMeetingRef.current === meeting.id) applyMeetingDetail(meeting);
+        else mergeMeetingDetail(meeting);
+      }
     } catch (e: any) {
-      setErr(String(e));
+      if (isCurrentUpload()) setErr(String(e));
     } finally {
-      setBusy(null);
+      if (activeUploadOpRef.current === opId) {
+        activeUploadOpRef.current = null;
+        uploadBusyRef.current = false;
+        setBusy(null);
+      }
+      if (activeMeetingUploads.get(activeProjectId) === opId) {
+        setActiveMeetingUpload(activeProjectId, null, completedMeeting);
+      }
+      if (uploadFocusTokenRef.current === uploadSelectionToken) uploadFocusTokenRef.current = null;
     }
   };
 
   const confirm = async (insight: MeetingInsight) => {
+    const activeProjectId = projectIdRef.current;
+    const activeMeetingId = active?.id;
+    if (!activeProjectId || !activeMeetingId || actionBusyRef.current) return;
+    const token = ++actionTokenRef.current;
+    actionBusyRef.current = true;
     setBusy("确认需求评估");
     setErr(null);
     try {
-      await confirmInsight(insight.id);
-      if (active) setActive(await getMeeting(active.id));
+      const confirmedInsight = await confirmInsight(insight.id);
+      if (!mountedRef.current || projectIdRef.current !== activeProjectId || activeMeetingRef.current !== activeMeetingId || actionTokenRef.current !== token) return;
+      const nextMeeting = await getMeeting(activeMeetingId);
+      if (!mountedRef.current || projectIdRef.current !== activeProjectId || activeMeetingRef.current !== activeMeetingId || actionTokenRef.current !== token) return;
+      applyMeetingDetail(nextMeeting);
       await load();
-      toast({ title: "已进入需求评估", tone: "success" });
+      if (mountedRef.current && projectIdRef.current === activeProjectId && activeMeetingRef.current === activeMeetingId && actionTokenRef.current === token) {
+        applyMeetingDetail(nextMeeting);
+        if (confirmedInsight.status === "creating_requirement" && !confirmedInsight.created_requirement_id) {
+          toast({ title: "需求创建仍在处理中", description: "稍后刷新，或等待一会儿再重试创建需求。", tone: "accent" });
+        } else {
+          toast({ title: "已进入需求评估", tone: "success" });
+        }
+      }
     } catch (e: any) {
-      setErr(String(e));
-    } finally { setBusy(null); }
+      if (mountedRef.current && projectIdRef.current === activeProjectId && activeMeetingRef.current === activeMeetingId && actionTokenRef.current === token) {
+        setErr(String(e));
+      }
+    } finally {
+      if (actionTokenRef.current === token) {
+        actionBusyRef.current = false;
+        setBusy(null);
+      }
+    }
   };
 
   const dismiss = async (insight: MeetingInsight) => {
+    const activeProjectId = projectIdRef.current;
+    const activeMeetingId = active?.id;
+    if (!activeProjectId || !activeMeetingId || actionBusyRef.current) return;
+    const token = ++actionTokenRef.current;
+    actionBusyRef.current = true;
     setBusy("忽略建议");
     setErr(null);
     try {
       await dismissInsight(insight.id);
-      if (active) setActive(await getMeeting(active.id));
+      if (!mountedRef.current || projectIdRef.current !== activeProjectId || activeMeetingRef.current !== activeMeetingId || actionTokenRef.current !== token) return;
+      const nextMeeting = await getMeeting(activeMeetingId);
+      if (!mountedRef.current || projectIdRef.current !== activeProjectId || activeMeetingRef.current !== activeMeetingId || actionTokenRef.current !== token) return;
+      applyMeetingDetail(nextMeeting);
       await load();
+      if (mountedRef.current && projectIdRef.current === activeProjectId && activeMeetingRef.current === activeMeetingId && actionTokenRef.current === token) {
+        applyMeetingDetail(nextMeeting);
+      }
     } catch (e: any) {
-      setErr(String(e));
-    } finally { setBusy(null); }
+      if (mountedRef.current && projectIdRef.current === activeProjectId && activeMeetingRef.current === activeMeetingId && actionTokenRef.current === token) {
+        setErr(String(e));
+      }
+    } finally {
+      if (actionTokenRef.current === token) {
+        actionBusyRef.current = false;
+        setBusy(null);
+      }
+    }
   };
 
   return (
@@ -156,7 +331,7 @@ export function ProjectMeetings() {
             上传录音 → 自动转写 → AI 助理整理纪要 → 人工确认 → 生成需求草稿。
           </p>
         </div>
-        <Button variant="ghost" size="sm" leftIcon={<RefreshCw className="h-3.5 w-3.5" />} onClick={() => load().catch((e) => setErr(String(e)))}>
+        <Button variant="ghost" size="sm" leftIcon={<RefreshCw className="h-3.5 w-3.5" />} onClick={() => guardedLoad()}>
           刷新
         </Button>
       </header>
@@ -173,11 +348,36 @@ export function ProjectMeetings() {
               value={title}
               onChange={(e) => setTitle(e.target.value)}
             />
-            <label className="glass-sunken block cursor-pointer rounded-sm border border-dashed border-line p-5 text-center transition hover:bg-accent-soft/40">
+            <label
+              className={`glass-sunken block rounded-sm border border-dashed border-line p-5 text-center transition ${
+                busy ? "cursor-not-allowed opacity-60" : "cursor-pointer hover:bg-accent-soft/40 focus-visible:ring-2 focus-visible:ring-accent/35"
+              }`}
+              role="button"
+              tabIndex={busy ? -1 : 0}
+              aria-disabled={!!busy}
+              onKeyDown={(e) => {
+                if (busy || (e.key !== "Enter" && e.key !== " ")) return;
+                e.preventDefault();
+                fileInputRef.current?.click();
+              }}
+            >
               <FileAudio2 className="mx-auto h-7 w-7 text-ink-faint" />
               <div className="mt-2 text-body-sm text-ink">{busy?.startsWith("上传") ? busy : "选择音频 / 会议转写文本"}</div>
               <p className="mt-1 text-caption text-ink-faint">支持音频走 ASR；也可直接传 .txt/.md 文本。</p>
-              <input className="hidden" type="file" accept="audio/*,.txt,.md" onChange={(e) => e.target.files?.[0] && upload(e.target.files[0])} />
+              <input
+                ref={fileInputRef}
+                className="sr-only"
+                type="file"
+                tabIndex={-1}
+                aria-hidden="true"
+                accept="audio/*,.txt,.md"
+                disabled={!!busy}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) upload(file);
+                  e.currentTarget.value = "";
+                }}
+              />
             </label>
             {err && (
               <p className="mt-3 flex items-center gap-2 text-caption text-error">
@@ -197,7 +397,12 @@ export function ProjectMeetings() {
                 className={`mb-1 w-full rounded-sm p-3 text-left transition ${
                   active?.id === meeting.id ? "bg-accent-soft" : "hover:bg-accent-soft/60"
                 }`}
-                onClick={() => setActive(meeting)}
+                onClick={() => {
+                  selectionTokenRef.current++;
+                  activeMeetingRef.current = meeting.id;
+                  setActive(meeting);
+                  setJob(null);
+                }}
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="truncate text-body-sm text-ink font-medium">{meeting.title}</span>
@@ -227,9 +432,22 @@ export function ProjectMeetings() {
                       <Loader2 className="h-3.5 w-3.5 animate-spin" /> {job?.message || "处理中"} · {job?.progress_percent ?? 10}%
                     </span>
                   )}
+                  {active.status === "failed" && (
+                    <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-caption text-error">
+                      <AlertCircle className="h-3.5 w-3.5" /> 处理失败
+                    </span>
+                  )}
                 </div>
                 {active.status === "processing" && (
                   <div className="mt-4"><Progress value={job?.progress_percent ?? 10} size="sm" tone="accent" /></div>
+                )}
+                {active.status === "failed" && (
+                  <div className="mt-4 rounded-sm border border-error/25 bg-error/10 p-3 text-body-sm text-error">
+                    <div className="font-medium">会议处理失败</div>
+                    <p className="mt-1 text-caption leading-5">
+                      {job?.error || job?.message || "转写或纪要生成没有成功，可以稍后重试上传，或先上传文本纪要。"}
+                    </p>
+                  </div>
                 )}
               </Card>
 
@@ -237,13 +455,13 @@ export function ProjectMeetings() {
                 <Card variant="glass-quiet" padding="md">
                   <h3 className="text-h4 text-ink mb-2">ASR 转写</h3>
                   <pre className="max-h-[420px] overflow-auto whitespace-pre-wrap glass-sunken rounded-sm p-3 text-caption leading-5 text-ink-soft">
-                    {active.transcript_text || "还在把声音变成文字…"}
+                    {active.transcript_text || (active.status === "failed" ? "转写失败，未生成可用文本。" : "还在把声音变成文字…")}
                   </pre>
                 </Card>
                 <Card variant="glass-quiet" padding="md">
                   <h3 className="text-h4 text-ink mb-2">会议纪要</h3>
                   <pre className="max-h-[420px] overflow-auto whitespace-pre-wrap glass-sunken rounded-sm p-3 text-caption leading-5 text-ink-soft">
-                    {active.minutes_md || "纪要生成中…"}
+                    {active.minutes_md || (active.status === "failed" ? "处理失败，未生成会议纪要。" : "纪要生成中…")}
                   </pre>
                 </Card>
               </div>
@@ -256,44 +474,52 @@ export function ProjectMeetings() {
                   {active.insights.length === 0 && (
                     <div className="text-caption text-ink-faint p-3">暂时没有识别出要进需求流程的内容。</div>
                   )}
-                  {active.insights.map((insight) => (
-                    <div key={insight.id} className="glass-sunken rounded-sm p-3">
-                      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-caption text-accent">{insightLabel(insight)}</span>
-                            <span className={`text-caption ${
-                              insight.status === "confirmed" ? "text-success"
-                              : insight.status === "dismissed" ? "text-ink-faint" : "text-warn"
-                            }`}>{insight.status === "confirmed" ? "已确认" : insight.status === "dismissed" ? "已忽略" : "待人工确认"}</span>
+                  {active.insights.map((insight) => {
+                    const createsRequirement = insight.kind === "new_requirement" || insight.kind === "requirement_change";
+                    const isCreatingRequirement = insight.status === "creating_requirement" && !insight.created_requirement_id && createsRequirement;
+                    const canConfirmInsight = insight.kind !== "normal_note" && (
+                      insight.status === "pending" || isCreatingRequirement || (insight.status === "confirmed" && !insight.created_requirement_id && createsRequirement)
+                    );
+                    const isRetry = (insight.status === "confirmed" || insight.status === "creating_requirement") && !insight.created_requirement_id && createsRequirement;
+                    return (
+                      <div key={insight.id} className="glass-sunken rounded-sm p-3">
+                        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-caption text-accent">{insightLabel(insight)}</span>
+                              <span className={`text-caption ${
+                                insight.status === "confirmed" ? "text-success"
+                                : insight.status === "dismissed" ? "text-ink-faint" : "text-warn"
+                              }`}>{insight.status === "confirmed" ? "已确认" : insight.status === "dismissed" ? "已忽略" : insight.status === "creating_requirement" ? "创建中" : "待人工确认"}</span>
+                            </div>
+                            <h4 className="mt-2 break-words text-body-sm font-medium text-ink">{insight.title}</h4>
+                            <p className="mt-2 whitespace-pre-wrap text-caption leading-5 text-ink-muted">{insight.description}</p>
+                            {insight.confidence_reason && <p className="mt-2 text-caption text-ink-faint">AI 判断：{insight.confidence_reason}</p>}
                           </div>
-                          <h4 className="mt-2 break-words text-body-sm font-medium text-ink">{insight.title}</h4>
-                          <p className="mt-2 whitespace-pre-wrap text-caption leading-5 text-ink-muted">{insight.description}</p>
-                          {insight.confidence_reason && <p className="mt-2 text-caption text-ink-faint">AI 判断：{insight.confidence_reason}</p>}
-                        </div>
-                        <div className="flex shrink-0 flex-wrap gap-2 sm:justify-end">
-                          {insight.created_requirement_id && (
-                            <Button variant="secondary" size="sm" onClick={() => nav(`/r/${insight.created_requirement_id}/clarify`)}>
-                              去澄清
-                            </Button>
-                          )}
-                          {insight.status === "pending" && insight.kind !== "normal_note" && (
-                            <Button variant="accent" size="sm" leftIcon={<Send className="h-3.5 w-3.5" />} disabled={!!busy} onClick={() => confirm(insight)}>
-                              进入评估
-                            </Button>
-                          )}
-                          {insight.status === "pending" && (
-                            <Button variant="ghost" size="sm" leftIcon={<Trash2 className="h-3.5 w-3.5" />} disabled={!!busy} onClick={() => dismiss(insight)}>
-                              忽略
-                            </Button>
-                          )}
-                          {insight.status === "confirmed" && !insight.created_requirement_id && (
-                            <span className="inline-flex items-center gap-1 text-caption text-success"><CheckCircle2 className="h-3.5 w-3.5" />已记录</span>
-                          )}
+                          <div className="flex shrink-0 flex-wrap gap-2 sm:justify-end">
+                            {insight.created_requirement_id && (
+                              <Button variant="secondary" size="sm" onClick={() => nav(`/r/${insight.created_requirement_id}/clarify`)}>
+                                去澄清
+                              </Button>
+                            )}
+                            {canConfirmInsight && (
+                              <Button variant="accent" size="sm" leftIcon={<Send className="h-3.5 w-3.5" />} disabled={!!busy} onClick={() => confirm(insight)}>
+                                {isRetry ? "重试创建需求" : "进入评估"}
+                              </Button>
+                            )}
+                            {insight.status === "pending" && (
+                              <Button variant="ghost" size="sm" leftIcon={<Trash2 className="h-3.5 w-3.5" />} disabled={!!busy} onClick={() => dismiss(insight)}>
+                                忽略
+                              </Button>
+                            )}
+                            {insight.status === "confirmed" && !insight.created_requirement_id && !createsRequirement && (
+                              <span className="inline-flex items-center gap-1 text-caption text-success"><CheckCircle2 className="h-3.5 w-3.5" />已记录</span>
+                            )}
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </Card>
             </div>
@@ -302,4 +528,11 @@ export function ProjectMeetings() {
       </div>
     </div>
   );
+}
+
+function newOperationId(prefix: string): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { File as FileIcon, FolderOpen, Loader2, Plus, RefreshCw, Watch } from "lucide-react";
 import { Badge, Button, Progress, Switch, toast } from "@yqgl/shared";
 import { invoke } from "@/lib/tauri";
@@ -21,10 +21,134 @@ type Attachment = {
 
 type UploadProgress = {
   req_id: string;
+  op_id?: string | null;
   phase: "init" | "chunk" | "finalize" | "done" | "error";
   sent: number;
   total: number;
 };
+
+const SPEC_WATCHER_UPLOAD_KEY = "__spec-watcher__";
+const MANUAL_BATCH_UPLOAD_PREFIX = "attach-batch-";
+const activeManualUploads = new Map<string, Map<string, number>>();
+const activeManualUploadListeners = new Set<() => void>();
+let uploadProgressBridgeStarted = false;
+
+function notifyActiveManualUploadListeners() {
+  activeManualUploadListeners.forEach((listener) => listener());
+}
+
+function setActiveAttachmentUpload(reqId: string | null | undefined, opId: string, active: boolean) {
+  if (!reqId) return;
+  const current = activeManualUploads.get(reqId);
+  let changed = false;
+  if (active) {
+    const next = current ?? new Map<string, number>();
+    if (!next.has(opId)) {
+      next.set(opId, 1);
+      activeManualUploads.set(reqId, next);
+      changed = true;
+    }
+  } else if (current?.delete(opId)) {
+    changed = true;
+    if (current.size === 0) activeManualUploads.delete(reqId);
+  }
+  if (changed) notifyActiveManualUploadListeners();
+}
+
+function incrementActiveAttachmentUpload(reqId: string | null | undefined, opId: string) {
+  if (!reqId) return;
+  const current = activeManualUploads.get(reqId) ?? new Map<string, number>();
+  current.set(opId, (current.get(opId) ?? 0) + 1);
+  activeManualUploads.set(reqId, current);
+  notifyActiveManualUploadListeners();
+}
+
+function decrementActiveAttachmentUpload(reqId: string | null | undefined, opId: string) {
+  if (!reqId) return;
+  const current = activeManualUploads.get(reqId);
+  if (!current?.has(opId)) return;
+  const nextCount = (current.get(opId) ?? 1) - 1;
+  if (nextCount > 0) current.set(opId, nextCount);
+  else current.delete(opId);
+  if (current.size === 0) activeManualUploads.delete(reqId);
+  notifyActiveManualUploadListeners();
+}
+
+function setActiveManualUpload(reqId: string, opId: string) {
+  setActiveAttachmentUpload(reqId, `${MANUAL_BATCH_UPLOAD_PREFIX}${opId}`, true);
+}
+
+function clearActiveManualUpload(reqId: string, opId: string) {
+  setActiveAttachmentUpload(reqId, `${MANUAL_BATCH_UPLOAD_PREFIX}${opId}`, false);
+}
+
+function uploadProgressKey(progress: UploadProgress): string {
+  return progress.op_id || SPEC_WATCHER_UPLOAD_KEY;
+}
+
+function syncActiveUploadProgress(progress: UploadProgress) {
+  const key = uploadProgressKey(progress);
+  if (progress.op_id) {
+    if (progress.phase === "init") {
+      if (!activeManualUploads.get(progress.req_id)?.has(key)) {
+        incrementActiveAttachmentUpload(progress.req_id, key);
+      }
+    } else if (progress.phase === "done" || progress.phase === "error") {
+      decrementActiveAttachmentUpload(progress.req_id, key);
+    } else if (!activeManualUploads.get(progress.req_id)?.has(key)) {
+      setActiveAttachmentUpload(progress.req_id, key, true);
+    }
+    return;
+  }
+  if (progress.phase === "init") {
+    incrementActiveAttachmentUpload(progress.req_id, key);
+  } else if (progress.phase === "done" || progress.phase === "error") {
+    decrementActiveAttachmentUpload(progress.req_id, key);
+  } else if (!hasActiveManualAttachmentUpload(progress.req_id)) {
+    setActiveAttachmentUpload(progress.req_id, key, true);
+  }
+}
+
+function ensureUploadProgressBridge() {
+  if (uploadProgressBridgeStarted || typeof window === "undefined") return;
+  uploadProgressBridgeStarted = true;
+  listen<UploadProgress>("upload-progress", syncActiveUploadProgress).catch(() => {
+    uploadProgressBridgeStarted = false;
+  });
+}
+
+function subscribeActiveManualUploads(listener: () => void) {
+  activeManualUploadListeners.add(listener);
+  return () => activeManualUploadListeners.delete(listener);
+}
+
+export function hasActiveManualAttachmentUpload(reqId: string | null | undefined): boolean {
+  return !!reqId && (activeManualUploads.get(reqId)?.size ?? 0) > 0;
+}
+
+export function useManualAttachmentUploadBusy(reqId: string | null | undefined): boolean {
+  const [active, setActive] = useState(() => hasActiveManualAttachmentUpload(reqId));
+
+  useEffect(() => {
+    ensureUploadProgressBridge();
+    const apply = () => setActive(hasActiveManualAttachmentUpload(reqId));
+    apply();
+    return subscribeActiveManualUploads(apply);
+  }, [reqId]);
+
+  return active;
+}
+
+async function openManualFiles(): Promise<string[]> {
+  const mockOpen = (window as any).__YQGL_MOCK_OPEN_FILES__;
+  if (typeof mockOpen === "function") {
+    const picked = await mockOpen();
+    return Array.isArray(picked) ? picked : picked ? [picked] : [];
+  }
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const picked = await open({ multiple: true, directory: false });
+  return Array.isArray(picked) ? picked : picked ? [picked] : [];
+}
 
 /**
  * 提交人侧的附件面板。两种入口：
@@ -38,6 +162,48 @@ export function FileAttachRail({ reqId, reqStatus }: { reqId: string; reqStatus?
   const [err, setErr] = useState<string | null>(null);
   const [progress, setProgress] = useState<UploadProgress | null>(null);
   const [watching, setWatching] = useState(false);
+  const [watcherBusy, setWatcherBusy] = useState(false);
+  const uploadBusyRef = useRef(false);
+  const activeManualUploadOpRef = useRef<string | null>(null);
+  const watcherBusyRef = useRef(false);
+  const watcherActionTokenRef = useRef(0);
+  const reqIdRef = useRef(reqId);
+  const refreshSeqRef = useRef(0);
+  const aliveRef = useRef(true);
+
+  const applyActiveManualUpload = useCallback(() => {
+    const activeUploads = activeManualUploads.get(reqId);
+    const activeOp = Array.from(activeUploads?.keys() ?? []).reduce<string | null>((found, opId) => {
+      if (found) return found;
+      if (opId.startsWith("attach-upload-")) return opId;
+      if (opId.startsWith(`${MANUAL_BATCH_UPLOAD_PREFIX}attach-upload-`)) {
+        return opId.slice(MANUAL_BATCH_UPLOAD_PREFIX.length);
+      }
+      return null;
+    }, null);
+    const active = (activeUploads?.size ?? 0) > 0;
+    activeManualUploadOpRef.current = activeOp;
+    uploadBusyRef.current = active;
+    setBusy(active);
+    if (!active) setProgress(null);
+  }, [reqId]);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      refreshSeqRef.current++;
+      watcherActionTokenRef.current++;
+      watcherBusyRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    reqIdRef.current = reqId;
+    watcherActionTokenRef.current++;
+    watcherBusyRef.current = false;
+    setWatcherBusy(false);
+  }, [reqId]);
 
   // Auto-stop the spec watcher when the requirement leaves a state in
   // which submitter attachments are accepted. Otherwise the watcher keeps
@@ -46,24 +212,59 @@ export function FileAttachRail({ reqId, reqStatus }: { reqId: string; reqStatus?
   useEffect(() => {
     if (!watching) return;
     if (reqStatus && !WATCHABLE_STATUSES.has(reqStatus)) {
+      let alive = true;
       invoke("stop_spec_watcher", { reqId })
-        .then(() => setWatching(false))
+        .then(() => { if (alive) setWatching(false); })
         .catch(() => { /* best-effort */ });
+      return () => { alive = false; };
     }
   }, [reqStatus, watching, reqId]);
 
   const refresh = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     setErr(null);
     try {
       const list = await invoke<Attachment[]>("list_attachments", { reqId });
+      if (!aliveRef.current || seq !== refreshSeqRef.current) return;
       setItems(list);
     } catch (e: any) {
+      if (!aliveRef.current || seq !== refreshSeqRef.current) return;
       setErr(String(e));
       setItems([]);
     }
   }, [reqId]);
 
   useEffect(() => { refresh(); }, [refresh]);
+
+  useEffect(() => {
+    ensureUploadProgressBridge();
+    applyActiveManualUpload();
+    return subscribeActiveManualUploads(applyActiveManualUpload);
+  }, [applyActiveManualUpload]);
+
+  useEffect(() => {
+    let alive = true;
+    invoke<boolean>("spec_watcher_status", { reqId })
+      .then((active) => { if (alive) setWatching(active === true); })
+      .catch(() => { if (alive) setWatching(false); });
+    return () => { alive = false; };
+  }, [reqId]);
+
+  const reconcileWatcher = useCallback(async (
+    targetReqId = reqId,
+    token = watcherActionTokenRef.current,
+  ) => {
+    try {
+      const active = await invoke<boolean>("spec_watcher_status", { reqId: targetReqId });
+      if (aliveRef.current && reqIdRef.current === targetReqId && watcherActionTokenRef.current === token) {
+        setWatching(active === true);
+      }
+    } catch {
+      if (aliveRef.current && reqIdRef.current === targetReqId && watcherActionTokenRef.current === token) {
+        setWatching(false);
+      }
+    }
+  }, [reqId]);
 
   // Subscribe to chunk-upload progress events. The `alive` flag protects
   // against the case where the component unmounts BEFORE `listen` resolves —
@@ -78,6 +279,10 @@ export function FileAttachRail({ reqId, reqStatus }: { reqId: string; reqStatus?
       // Without this we'd setState on an unmounted component and fire a
       // wasted list_attachments whose result is discarded.
       if (!alive || p.req_id !== reqId) return;
+      const activeManualOp = activeManualUploadOpRef.current;
+      if (p.op_id && activeManualOp && p.op_id !== activeManualOp) {
+        return;
+      }
       setProgress(p);
       if (p.phase === "done") {
         setProgress(null);
@@ -90,54 +295,89 @@ export function FileAttachRail({ reqId, reqStatus }: { reqId: string; reqStatus?
   }, [reqId, refresh]);
 
   const pickAndUpload = async () => {
+    if (uploadBusyRef.current || activeManualUploads.has(reqId)) return;
+    const opId = newOperationId("attach-upload");
+    uploadBusyRef.current = true;
+    activeManualUploadOpRef.current = opId;
+    setActiveManualUpload(reqId, opId);
     setErr(null);
     setBusy(true);
     try {
       // Native file picker via tauri-plugin-dialog. Multi-select OK.
-      const { open } = await import("@tauri-apps/plugin-dialog");
-      const picked = await open({ multiple: true, directory: false });
-      const paths = Array.isArray(picked) ? picked : picked ? [picked] : [];
-      if (paths.length === 0) { setBusy(false); return; }
+      const paths = await openManualFiles();
+      if (paths.length === 0) return;
 
-      // Settle each upload independently — one bad file shouldn't abort
-      // the whole batch (and shouldn't cause the user to retry already-
-      // uploaded files as duplicates).
-      const results = await Promise.allSettled(
-        paths.map((p) => invoke("upload_attachment", { reqId, filePath: p })),
-      );
-      const ok = results.filter((r) => r.status === "fulfilled").length;
+      // Upload sequentially. The whole manual batch shares one op id so a
+      // remounted detail page can keep the button disabled until the batch ends.
+      const results: Array<{ ok: true } | { ok: false; reason: unknown }> = [];
+      for (const p of paths) {
+        try {
+          await invoke("upload_attachment", { reqId, filePath: p, opId });
+          results.push({ ok: true });
+        } catch (reason) {
+          results.push({ ok: false, reason });
+        }
+      }
+      const ok = results.filter((r) => r.ok).length;
       const fail = paths.length - ok;
-      if (fail === 0) {
-        toast({ title: `已上传 ${ok} 个文件`, tone: "success" });
-      } else {
-        const firstErr = results.find((r) => r.status === "rejected") as PromiseRejectedResult | undefined;
-        toast({
-          title: `上传完成 ${ok}/${paths.length}`,
-          description: `${fail} 个失败${firstErr ? `：${String(firstErr.reason).slice(0, 100)}` : ""}`,
-          tone: "warn",
-        });
+      if (aliveRef.current && activeManualUploadOpRef.current === opId) {
+        if (fail === 0) {
+          toast({ title: `已上传 ${ok} 个文件`, tone: "success" });
+        } else {
+          const firstErr = results.find((r): r is { ok: false; reason: unknown } => !r.ok);
+          toast({
+            title: `上传完成 ${ok}/${paths.length}`,
+            description: `${fail} 个失败${firstErr ? `：${String(firstErr.reason).slice(0, 100)}` : ""}`,
+            tone: "warn",
+          });
+        }
       }
       await refresh();
     } catch (e: any) {
-      setErr(String(e));
-      toast({ title: "上传失败", description: String(e), tone: "error" });
+      if (aliveRef.current && activeManualUploadOpRef.current === opId) {
+        setErr(String(e));
+        toast({ title: "上传失败", description: String(e), tone: "error" });
+      }
     } finally {
-      setBusy(false);
-      setProgress(null);
+      if (activeManualUploadOpRef.current === opId) {
+        activeManualUploadOpRef.current = null;
+        uploadBusyRef.current = false;
+        if (aliveRef.current) {
+          setBusy(false);
+          setProgress(null);
+        }
+      }
+      clearActiveManualUpload(reqId, opId);
     }
   };
 
   const toggleWatcher = async (next: boolean) => {
+    if (watcherBusyRef.current) return;
+    const actionReqId = reqIdRef.current;
+    const token = ++watcherActionTokenRef.current;
+    const isCurrent = () =>
+      aliveRef.current && reqIdRef.current === actionReqId && watcherActionTokenRef.current === token;
+    watcherBusyRef.current = true;
+    setWatcherBusy(true);
     try {
       if (next) {
-        await invoke("start_spec_watcher", { reqId });
+        await invoke("start_spec_watcher", { reqId: actionReqId });
+        if (!isCurrent()) return;
         toast({ title: "已开启文件夹监听", description: "spec/ 文件夹里新增/修改的文件会自动上传。", tone: "info" });
       } else {
-        await invoke("stop_spec_watcher", { reqId });
+        await invoke("stop_spec_watcher", { reqId: actionReqId });
+        if (!isCurrent()) return;
       }
       setWatching(next);
     } catch (e: any) {
+      if (!isCurrent()) return;
       toast({ title: next ? "开启失败" : "关闭失败", description: String(e), tone: "error" });
+      await reconcileWatcher(actionReqId, token);
+    } finally {
+      if (isCurrent()) {
+        watcherBusyRef.current = false;
+        setWatcherBusy(false);
+      }
     }
   };
 
@@ -178,6 +418,7 @@ export function FileAttachRail({ reqId, reqStatus }: { reqId: string; reqStatus?
           </Button>
           <Switch
             checked={watching}
+            disabled={watcherBusy}
             onChange={(e) => toggleWatcher(e.target.checked)}
             aria-label="文件夹监听"
           />
@@ -223,4 +464,11 @@ export function FileAttachRail({ reqId, reqStatus }: { reqId: string; reqStatus?
       )}
     </div>
   );
+}
+
+function newOperationId(prefix: string): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }

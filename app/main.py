@@ -2,6 +2,8 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
+import hashlib
+import json
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -106,10 +108,49 @@ async def _resume_stuck_jobs() -> None:
     forever — no in-process worker owns them anymore.
     """
     from datetime import datetime, timedelta
-    from models import BackgroundJob, KnowledgeAskRun, MeetingRecord, Requirement
+    from models import BackgroundJob, Delivery, KnowledgeAskRun, MeetingRecord, Requirement, User
+    from services.lifecycle import flush_status_notifications, queue_status_notifications
+    from services.workspaces import sync_workspace_to_status
     db = SessionLocal()
     try:
         cutoff = datetime.utcnow() - timedelta(minutes=15)
+        pending_notifications = []
+        recovered_delivery_ids: set[str] = set()
+        recovered_doc = (
+            "## 交付文档生成未完成\n\n"
+            "服务在生成交付文档时重启，已自动恢复为可验收状态。交付整包已经保留，可以直接下载验收；"
+            "如仍需要 AI 交付文档，请让接单人重新交付或联系维护者重跑。"
+        )
+
+        def recover_delivery_doc_pending(req: Requirement) -> None:
+            latest_delivery = (
+                db.query(Delivery)
+                .filter(Delivery.requirement_id == req.id)
+                .order_by(Delivery.round.desc())
+                .first()
+            )
+            if latest_delivery and delivery_upload_router._delivery_doc_is_placeholder(latest_delivery.delivery_doc_md):
+                latest_delivery.delivery_doc_md = recovered_doc
+            if latest_delivery:
+                recovered_delivery_ids.add(latest_delivery.id)
+            req.status = "delivered"
+            if req.delivery_doc_ready_at is None:
+                req.delivery_doc_ready_at = datetime.utcnow()
+            actor = None
+            if latest_delivery and latest_delivery.submitted_by_nickname:
+                actor = db.query(User).filter(User.nickname == latest_delivery.submitted_by_nickname).first()
+            if not actor and req.claimed_by_user_id:
+                actor = db.query(User).filter(User.id == req.claimed_by_user_id).first()
+            if not actor and req.submitter_user_id:
+                actor = db.query(User).filter(User.id == req.submitter_user_id).first()
+            if actor:
+                sync_workspace_to_status(db, req, actor)
+            notification_actor = actor or User(
+                id="startup-recovery",
+                nickname=(latest_delivery.submitted_by_nickname if latest_delivery else None) or "系统恢复",
+            )
+            pending_notifications.extend(queue_status_notifications(db, req, "delivered", notification_actor))
+
         stale_jobs = (
             db.query(BackgroundJob)
             .filter(BackgroundJob.status == "running", BackgroundJob.updated_at < cutoff)
@@ -127,24 +168,24 @@ async def _resume_stuck_jobs() -> None:
                     # (user can re-trigger). delivery_doc_pending came from
                     # delivery_upload finalize; revert to delivered (skip the
                     # AI doc — manual review still works).
-                    req.status = "ready" if req.status == "ai_processing" else "delivered"
+                    if req.status == "ai_processing":
+                        req.status = "ready"
+                    else:
+                        recover_delivery_doc_pending(req)
 
         # Requirements stranded in `delivery_doc_pending` with NO owning job.
         # `_finalize_doc` (delivery_upload) spawns its doc-generation task
         # WITHOUT a BackgroundJob, so the job-driven recovery above can't reach
-        # a requirement stuck there by a crashed/failed finalize. The
-        # deliverable zip + Delivery row are already committed, so the safe
-        # terminal state is `delivered` (manual review still works; the AI doc
-        # is just missing).
+        # a requirement stuck there by a crashed/failed finalize. At startup
+        # there is no surviving in-process finalize task, even if the row is
+        # younger than the generic job cutoff, so recover all of them.
         stale_deliveries = (
             db.query(Requirement)
-            .filter(Requirement.status == "delivery_doc_pending", Requirement.updated_at < cutoff)
+            .filter(Requirement.status == "delivery_doc_pending")
             .all()
         )
         for req in stale_deliveries:
-            req.status = "delivered"
-            if req.delivery_doc_ready_at is None:
-                req.delivery_doc_ready_at = datetime.utcnow()
+            recover_delivery_doc_pending(req)
 
         # Meetings whose analyze-task was killed mid-stream.
         stale_meetings = (
@@ -168,6 +209,11 @@ async def _resume_stuck_jobs() -> None:
         total = len(stale_jobs) + len(stale_deliveries) + len(stale_meetings) + len(stale_asks)
         if total:
             db.commit()
+            await flush_status_notifications(pending_notifications)
+            for delivery_id in recovered_delivery_ids:
+                delivery = db.query(Delivery).filter(Delivery.id == delivery_id).first()
+                if delivery:
+                    await delivery_upload_router._publish_delivery_ready_if_current(db, delivery, [])
             _logger.info(
                 "resumed %d stuck record(s): %d jobs, %d deliveries, %d meetings, %d asks",
                 total, len(stale_jobs), len(stale_deliveries), len(stale_meetings), len(stale_asks),
@@ -291,8 +337,7 @@ def client_file(name: str):
 # Looks for installers in /srv/yqgl/downloads/ (mirrored from local CI), plus
 # an optional GitHub Release URL for the macOS universal client.
 DOWNLOADS_ROOT = Path("/srv/yqgl/downloads")
-if DOWNLOADS_ROOT.is_dir():
-    app.mount("/downloads", StaticFiles(directory=DOWNLOADS_ROOT), name="downloads")
+app.mount("/downloads", StaticFiles(directory=DOWNLOADS_ROOT, check_dir=False), name="downloads")
 
 
 def _download_entry(
@@ -308,12 +353,14 @@ def _download_entry(
         target = DOWNLOADS_ROOT / filename
         if target.exists():
             stat = target.stat()
+            source_key = _download_source_key(target)
             return {
                 "id": id,
                 "label": label,
                 "url": f"/downloads/{filename}",
                 "size_bytes": stat.st_size,
                 "mtime": stat.st_mtime,
+                "version_key": source_key,
                 "external": False,
                 "note": note,
             }
@@ -324,10 +371,44 @@ def _download_entry(
             "url": fallback_url,
             "size_bytes": fallback_size,
             "mtime": 0,
+            "version_key": fallback_url,
             "external": True,
             "note": note,
         }
     return None
+
+
+def _file_sha256(target: Path) -> str:
+    digest = hashlib.sha256()
+    with target.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _download_source_key(target: Path) -> str:
+    actual_hash = _file_sha256(target)
+    sidecar = target.with_name(f"{target.name}.source.json")
+    if sidecar.exists():
+        try:
+            data = json.loads(sidecar.read_text(encoding="utf-8"))
+            installer_hash = str(data.get("installer_sha256") or "").strip().lower()
+            source_hash = str(data.get("source_hash") or "").strip()
+            if installer_hash:
+                if installer_hash == actual_hash.lower():
+                    return f"sha256:{actual_hash}"
+                _logger.warning(
+                    "download sidecar hash mismatch for %s: sidecar=%s actual=%s; using actual installer hash",
+                    target.name,
+                    installer_hash,
+                    actual_hash,
+                )
+                return f"sha256:{actual_hash}"
+            if source_hash:
+                return f"source:{source_hash}:sha256:{actual_hash}"
+        except Exception:
+            pass
+    return f"sha256:{actual_hash}"
 
 
 @app.get("/api/downloads/manifest")
@@ -343,7 +424,7 @@ def downloads_manifest() -> dict:
                 id="windows",
                 label="Windows",
                 filename="yqgl-client-setup.exe",
-                note="本地工作台 + 托盘常驻",
+                note="直接安装包；一行安装脚本会预填服务端",
             ),
             _download_entry(
                 id="macos",
@@ -359,7 +440,7 @@ def downloads_manifest() -> dict:
     if not platforms:
         return {"available": False, "platforms": []}
     primary = platforms[0]
-    version_key = "|".join(f"{p['id']}:{p.get('mtime') or p['url']}" for p in platforms)
+    version_key = "|".join(f"{p['id']}:{p.get('version_key') or p['url']}" for p in platforms)
     return {
         "available": True,
         "url": primary["url"],
@@ -372,7 +453,7 @@ def downloads_manifest() -> dict:
 
 # ───── static frontend (vite build deployed to /srv/yqgl/web/dist) ─────
 WEB_ROOT = Path("/srv/yqgl/web/dist")
-if WEB_ROOT.is_dir():
+if WEB_ROOT.is_dir() and (WEB_ROOT / "assets").is_dir():
     app.mount("/assets", StaticFiles(directory=WEB_ROOT / "assets"), name="assets")
 
     @app.get("/")

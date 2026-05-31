@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Archive, RotateCcw, Trash2, X } from "lucide-react";
+import { Modal } from "@yqgl/shared";
 import type { Project } from "@/lib/types";
 
 type Action = "archive" | "delete" | "restore";
@@ -54,53 +55,49 @@ export function ProjectStateConfirm({
     setValue("");
   }, [project.id, action]);
 
-  // ESC cancels the confirm (only when not mid-submit, so a slow archive
-  // can't be half-abandoned). Matches the X button affordance.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && !busy) onCancel(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [busy, onCancel]);
-
   return (
-    <div className="fixed inset-0 z-50 grid place-items-center bg-stone-950/30 px-4 backdrop-blur-sm" role="dialog" aria-modal="true">
-      <section className="w-full max-w-lg rounded-lg border border-stone-200 bg-[#fffdf8] p-5 shadow-2xl">
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <h2 className="flex items-center gap-2 text-lg font-semibold text-stone-950">
-              <Icon className="h-5 w-5 text-stone-500" aria-hidden="true" />
-              {copy.title}
-            </h2>
-            <p className="mt-2 text-sm leading-6 text-stone-600">{copy.body}</p>
-          </div>
-          <button className="button-ghost min-h-9 w-9 px-0" aria-label="关闭" onClick={onCancel}>
-            <X className="h-4 w-4" aria-hidden="true" />
-          </button>
-        </div>
-        <div className="mt-4 rounded-lg border border-stone-200 bg-[#fffaf1] p-3">
-          <div className="text-sm font-semibold text-stone-950">{project.name}</div>
-          <div className="mt-1 font-mono text-xs text-stone-500">{project.slug}</div>
-        </div>
-        <label className="mt-4 block text-xs font-medium text-stone-500" htmlFor="project-confirm-name">
-          输入项目名确认
-        </label>
-        <input
-          id="project-confirm-name"
-          className="field mt-2"
-          value={value}
-          autoFocus
-          onChange={(event) => setValue(event.target.value)}
-          placeholder={project.name}
-        />
-        {error && <p className="mt-3 text-sm text-red-700">{error}</p>}
-        <div className="mt-5 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+    <Modal
+      open
+      size="md"
+      dismissOnBackdrop={!busy}
+      onClose={() => { if (!busy) onCancel(); }}
+      className="border border-stone-200 bg-[#fffdf8] text-stone-900 shadow-2xl"
+      title={<span className="flex items-center gap-2"><Icon className="h-5 w-5 text-stone-500" aria-hidden="true" />{copy.title}</span>}
+      description={copy.body}
+      footer={
+        <>
           <button className="button-secondary" disabled={busy} onClick={onCancel}>取消</button>
           <button className={copy.tone} disabled={!canConfirm} onClick={onConfirm}>
             <Icon className="h-4 w-4" aria-hidden="true" />
             {busy ? "处理中…" : copy.button}
           </button>
-        </div>
-      </section>
-    </div>
+        </>
+      }
+    >
+      <button
+        className="button-ghost absolute right-4 top-4 min-h-9 w-9 px-0"
+        aria-label="关闭"
+        disabled={busy}
+        onClick={() => { if (!busy) onCancel(); }}
+      >
+        <X className="h-4 w-4" aria-hidden="true" />
+      </button>
+      <div className="rounded-lg border border-stone-200 bg-[#fffaf1] p-3">
+        <div className="text-sm font-semibold text-stone-950">{project.name}</div>
+        <div className="mt-1 font-mono text-xs text-stone-500">{project.slug}</div>
+      </div>
+      <label className="mt-4 block text-xs font-medium text-stone-500" htmlFor="project-confirm-name">
+        输入项目名确认
+      </label>
+      <input
+        id="project-confirm-name"
+        className="field mt-2"
+        value={value}
+        autoFocus
+        onChange={(event) => setValue(event.target.value)}
+        placeholder={project.name}
+      />
+      {error && <p className="mt-3 text-sm text-red-700">{error}</p>}
+    </Modal>
   );
 }

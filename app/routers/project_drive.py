@@ -10,7 +10,7 @@ import shutil
 import tempfile
 import uuid
 import zipfile
-from datetime import datetime
+from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -53,6 +53,7 @@ logger = logging.getLogger(__name__)
 
 CHUNK_SIZE = 5 * 1024 * 1024
 MAX_BYTES = 1024 * 1024 * 1024
+MAX_SYNC_PARSE_BYTES = 8 * 1024 * 1024
 TEXT_PREVIEW_LIMIT = 500_000
 CODE_EXTS = {
     ".py", ".ts", ".tsx", ".js", ".jsx", ".css", ".scss", ".html", ".htm",
@@ -407,12 +408,21 @@ def _full_text_path(project_id: str, item_id: str, version_id: str) -> Path:
     return folder / f"{version_id}.txt"
 
 
+def _parse_if_small(filename: str, mime: str | None, path: Path, size: int) -> tuple[str, str]:
+    if size > MAX_SYNC_PARSE_BYTES or not is_parseable(filename, mime):
+        return "", ""
+    return parse_file(path)
+
+
 def _record_op(db: Session, project_id: str, actor: User, op_type: str, payload: dict[str, Any]) -> ProjectDriveOperation:
+    now = datetime.utcnow()
     op = ProjectDriveOperation(
         project_id=project_id,
         actor_user_id=actor.id,
         op_type=op_type,
         payload_json=json.dumps(payload, ensure_ascii=False),
+        created_at=now,
+        updated_at=now,
     )
     db.add(op)
     db.flush()
@@ -469,25 +479,137 @@ def _breadcrumbs(db: Session, project_id: str, parent_id: str | None) -> list[Dr
 
 
 def _read_text(path: Path) -> str:
-    return path.read_text(encoding="utf-8", errors="replace")[:TEXT_PREVIEW_LIMIT]
+    with path.open("rb") as f:
+        data = f.read(TEXT_PREVIEW_LIMIT + 4096)
+    return data.decode("utf-8", errors="replace")[:TEXT_PREVIEW_LIMIT]
 
 
-def _restore_items(db: Session, items: list[ProjectDriveItem], actor: User) -> None:
+def _restore_candidates(db: Session, items: list[ProjectDriveItem], *, include_descendants: bool = True) -> list[ProjectDriveItem]:
+    """Return ancestors + descendants needed to make restored items visible."""
+    seen: set[str] = set()
+    out: list[ProjectDriveItem] = []
+
+    def add(item: ProjectDriveItem) -> None:
+        if item.id in seen:
+            return
+        seen.add(item.id)
+        out.append(item)
+
+    for item in items:
+        chain: list[ProjectDriveItem] = []
+        cursor = _require_item(db, item.parent_id, include_deleted=True) if item.parent_id else None
+        for _ in range(100):
+            if cursor is None:
+                break
+            if cursor.id == item.id:
+                raise HTTPException(status_code=400, detail="folder chain contains a cycle")
+            if cursor.project_id != item.project_id:
+                raise HTTPException(status_code=400, detail="folder chain crosses project boundary")
+            chain.append(cursor)
+            cursor = _require_item(db, cursor.parent_id, include_deleted=True) if cursor.parent_id else None
+        else:
+            raise HTTPException(status_code=400, detail="folder chain too deep (>100); refusing to restore")
+        for ancestor in reversed(chain):
+            add(ancestor)
+        if include_descendants:
+            for descendant in _descendants(db, [item], include_deleted=True):
+                add(descendant)
+        else:
+            add(item)
+    return out
+
+
+def _op_dt(value: datetime | None) -> str | None:
+    return value.isoformat() if value else None
+
+
+def _parse_op_dt(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed
+
+
+def _restore_items(
+    db: Session,
+    items: list[ProjectDriveItem],
+    actor: User,
+    *,
+    include_descendants: bool = True,
+) -> tuple[list[str], dict[str, dict[str, Any]]]:
     now = datetime.utcnow()
-    for item in _descendants(db, items, include_deleted=True):
+    changed_ids: list[str] = []
+    restore_state: dict[str, dict[str, Any]] = {}
+    for item in _restore_candidates(db, items, include_descendants=include_descendants):
+        was_deleted = item.deleted_at is not None or item.deleted_by_user_id is not None
+        old_name = item.name
+        renamed = False
+        if _active_sibling(db, item.project_id, item.parent_id, item.name, exclude_id=item.id):
+            item.name = _unique_name(db, item.project_id, item.parent_id, item.name, exclude_id=item.id)
+            renamed = True
+        if not was_deleted and not renamed:
+            continue
+        restore_state[item.id] = {
+            "name": old_name,
+            "was_deleted": was_deleted,
+            "deleted_at": _op_dt(item.deleted_at),
+            "deleted_by_user_id": item.deleted_by_user_id,
+        }
         item.deleted_at = None
         item.deleted_by_user_id = None
         item.updated_by_user_id = actor.id
         item.updated_at = now
+        changed_ids.append(item.id)
+    return changed_ids, restore_state
 
 
-def _soft_delete_items(db: Session, items: list[ProjectDriveItem], actor: User) -> None:
+def _undo_restore_items(db: Session, restore_state: dict[str, Any], actor: User) -> list[str]:
     now = datetime.utcnow()
-    for item in _descendants(db, items, include_deleted=True):
+    changed_ids: list[str] = []
+    for item_id, raw_state in restore_state.items():
+        if not isinstance(raw_state, dict):
+            continue
+        item = _require_item(db, item_id, include_deleted=True)
+        old_name = raw_state.get("name")
+        if isinstance(old_name, str) and old_name:
+            item.name = old_name
+        if raw_state.get("was_deleted", True):
+            item.deleted_at = _parse_op_dt(raw_state.get("deleted_at")) or now
+            item.deleted_by_user_id = raw_state.get("deleted_by_user_id") or actor.id
+        else:
+            item.deleted_at = None
+            item.deleted_by_user_id = None
+        item.updated_by_user_id = actor.id
+        item.updated_at = now
+        changed_ids.append(item.id)
+    return changed_ids
+
+
+def _mark_deleted_items(items: list[ProjectDriveItem], actor: User) -> list[str]:
+    now = datetime.utcnow()
+    changed_ids: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if item.id in seen:
+            continue
+        seen.add(item.id)
+        if item.deleted_at is not None or item.deleted_by_user_id is not None:
+            continue
         item.deleted_at = now
         item.deleted_by_user_id = actor.id
         item.updated_by_user_id = actor.id
         item.updated_at = now
+        changed_ids.append(item.id)
+    return changed_ids
+
+
+def _soft_delete_items(db: Session, items: list[ProjectDriveItem], actor: User) -> list[str]:
+    return _mark_deleted_items(_descendants(db, items, include_deleted=True), actor)
 
 
 _COPY_MAX_DESCENDANTS = 2000
@@ -791,6 +913,9 @@ async def upload_drive_chunk(project_id: str, upload_id: str, idx: int, request:
     except HTTPException:
         target.unlink(missing_ok=True)
         raise
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
     if written != expected_size:
         target.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=f"chunk size mismatch: got {written}, expected {expected_size}")
@@ -910,9 +1035,8 @@ def finalize_drive_upload(
     version.storage_path = str(final_path)
     version.sha256 = h.hexdigest()
     full = ""
-    if is_parseable(item.name, version.mime):
-        preview, full = parse_file(final_path)
-        version.parsed_text = preview or None
+    preview, full = _parse_if_small(item.name, version.mime, final_path, total)
+    version.parsed_text = preview or None
     if full:
         full_path = _full_text_path(project_id, item.id, version.id)
         full_path.write_text(full, encoding="utf-8")
@@ -981,6 +1105,37 @@ def download_drive_file(
     )
 
 
+@router.get("/drive/files/{item_id}/render-html")
+def render_drive_html(
+    item_id: str,
+    db: Session = Depends(get_db),
+    _: User = Depends(current_user),
+):
+    item = _require_item(db, item_id, include_deleted=False)
+    if item.kind != "file":
+        raise HTTPException(status_code=400, detail="folders cannot be rendered")
+    if Path(item.name).suffix.lower() not in {".html", ".htm"}:
+        raise HTTPException(status_code=400, detail="only html files can be rendered")
+    version = _current_version(db, item)
+    if not version:
+        raise HTTPException(status_code=404, detail="file has no version")
+    path = Path(version.storage_path)
+    if not path.exists():
+        raise HTTPException(status_code=410, detail="file missing on disk")
+    return Response(
+        _read_text(path),
+        media_type="text/html; charset=utf-8",
+        headers={
+            "Content-Disposition": "inline",
+            "Content-Security-Policy": (
+                "sandbox; default-src 'none'; img-src data: blob:; "
+                "style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'"
+            ),
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 @router.post("/drive/bulk-download")
 def bulk_download_drive(
     payload: DriveBulkIn,
@@ -1003,23 +1158,39 @@ def bulk_download_drive(
     tmp = tempfile.NamedTemporaryFile(prefix="project-drive-", suffix=".zip", delete=False)
     tmp_path = Path(tmp.name)
     tmp.close()
+    written_paths: set[str] = set()
+
+    def zip_path_for(item: ProjectDriveItem, *, folder: bool = False) -> str:
+        raw = _item_path(db, item).strip("/") or item.name
+        if folder:
+            raw = raw.rstrip("/") + "/"
+        candidate = raw
+        base = raw.rstrip("/")
+        suffix = "/" if folder else ""
+        stem_path = Path(base)
+        stem = stem_path.with_suffix("").as_posix()
+        ext = stem_path.suffix
+        counter = 2
+        while candidate in written_paths:
+            candidate = f"{stem} ({counter}){ext}{suffix}"
+            counter += 1
+        written_paths.add(candidate)
+        return candidate
+
     try:
+        seen_items: set[str] = set()
         with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as z:
             for root in items:
-                base = root.name
                 for item in _descendants(db, [root]):
-                    rel_parts: list[str] = []
-                    cursor: ProjectDriveItem | None = item
-                    while cursor and cursor.id != root.parent_id:
-                        rel_parts.append(cursor.name)
-                        cursor = _require_item(db, cursor.parent_id) if cursor.parent_id else None
-                    rel = Path(*reversed(rel_parts)) if rel_parts else Path(base)
+                    if item.id in seen_items:
+                        continue
+                    seen_items.add(item.id)
                     if item.kind == "folder":
-                        z.writestr(str(rel).replace("\\", "/").rstrip("/") + "/", "")
+                        z.writestr(zip_path_for(item, folder=True), "")
                     else:
                         version = _current_version(db, item)
                         if version and Path(version.storage_path).exists():
-                            z.write(version.storage_path, str(rel).replace("\\", "/"))
+                            z.write(version.storage_path, zip_path_for(item))
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -1047,7 +1218,7 @@ def preview_drive_file(item_id: str, db: Session = Depends(get_db), _: User = De
         content = _read_text(path) if path.exists() else version.parsed_text
         return DrivePreviewOut(
             item_id=item.id, name=item.name, preview_type="html", mime=version.mime,
-            content=content, render_url=f"{download_url}?inline=1", download_url=download_url, version_no=version.version_no,
+            content=content, render_url=f"/api/drive/files/{item.id}/render-html", download_url=download_url, version_no=version.version_no,
         )
     if ext in OFFICE_EXTS:
         content = ""
@@ -1199,6 +1370,7 @@ def cut_one_drive_item(
     item = _require_item(db, item_id)
     _require_manage_item(db, item, user)
     old_parent_id = item.parent_id
+    old_name = item.name
     _require_folder(db, item.project_id, target_parent_id)
     if item.kind == "folder":
         _ensure_no_cycle(db, item, target_parent_id)
@@ -1206,7 +1378,10 @@ def cut_one_drive_item(
     item.parent_id = target_parent_id
     item.updated_by_user_id = user.id
     item.updated_at = datetime.utcnow()
-    _record_op(db, item.project_id, user, "paste_cut", {"old_parents": {item.id: old_parent_id}})
+    _record_op(db, item.project_id, user, "paste_cut", {
+        "old_parents": {item.id: old_parent_id},
+        "old_state": {item.id: {"parent_id": old_parent_id, "name": old_name}},
+    })
     db.commit()
     db.refresh(item)
     _publish_drive_changed(item.project_id, [item.id])
@@ -1218,10 +1393,10 @@ def cut_one_drive_item(
 def delete_drive_item(item_id: str, background: BackgroundTasks, db: Session = Depends(get_db), user: User = Depends(current_user)) -> DriveOperationOut:
     item = _require_item(db, item_id)
     _require_manage_item(db, item, user)
-    _soft_delete_items(db, [item], user)
-    op = _record_op(db, item.project_id, user, "delete", {"item_ids": [item.id]})
+    changed_ids = _soft_delete_items(db, [item], user)
+    op = _record_op(db, item.project_id, user, "delete", {"item_ids": [item.id], "changed_ids": changed_ids})
     db.commit()
-    _publish_drive_changed(item.project_id, [item.id])
+    _publish_drive_changed(item.project_id, changed_ids)
     schedule_project_reindex(background, item.project_id)
     return DriveOperationOut(operation_id=op.id)
 
@@ -1236,10 +1411,10 @@ def bulk_delete_drive_items(payload: DriveBulkIn, background: BackgroundTasks, d
         raise HTTPException(status_code=400, detail="all items must belong to the same project")
     for item in items:
         _require_manage_item(db, item, user)
-    _soft_delete_items(db, items, user)
-    op = _record_op(db, project_id, user, "delete", {"item_ids": [item.id for item in items]})
+    changed_ids = _soft_delete_items(db, items, user)
+    op = _record_op(db, project_id, user, "delete", {"item_ids": [item.id for item in items], "changed_ids": changed_ids})
     db.commit()
-    _publish_drive_changed(project_id, [item.id for item in items])
+    _publish_drive_changed(project_id, changed_ids)
     schedule_project_reindex(background, project_id)
     return DriveOperationOut(operation_id=op.id)
 
@@ -1248,15 +1423,47 @@ def bulk_delete_drive_items(payload: DriveBulkIn, background: BackgroundTasks, d
 def restore_drive_item(item_id: str, background: BackgroundTasks, db: Session = Depends(get_db), user: User = Depends(current_user)) -> DriveItemOut:
     item = _require_item(db, item_id, include_deleted=True)
     _require_manage_item(db, item, user)
-    if _active_sibling(db, item.project_id, item.parent_id, item.name, exclude_id=item.id):
-        item.name = _unique_name(db, item.project_id, item.parent_id, item.name, exclude_id=item.id)
-    _restore_items(db, [item], user)
-    _record_op(db, item.project_id, user, "restore", {"item_ids": [item.id]})
+    changed_ids, restore_state = _restore_items(db, [item], user)
+    if changed_ids:
+        _record_op(
+            db,
+            item.project_id,
+            user,
+            "restore",
+            {"item_ids": [item.id], "changed_ids": changed_ids, "restore_state": restore_state},
+        )
     db.commit()
     db.refresh(item)
-    _publish_drive_changed(item.project_id, [item.id])
+    _publish_drive_changed(item.project_id, changed_ids)
     schedule_project_reindex(background, item.project_id)
     return _item_out(db, item)
+
+
+@router.post("/drive/bulk-restore", response_model=DriveOperationOut)
+def bulk_restore_drive_items(payload: DriveBulkIn, background: BackgroundTasks, db: Session = Depends(get_db), user: User = Depends(current_user)) -> DriveOperationOut:
+    items = [_require_item(db, item_id, include_deleted=True) for item_id in payload.item_ids]
+    if not items:
+        return DriveOperationOut()
+    project_id = items[0].project_id
+    if any(item.project_id != project_id for item in items):
+        raise HTTPException(status_code=400, detail="all items must belong to the same project")
+    for item in items:
+        _require_manage_item(db, item, user)
+    changed_ids, restore_state = _restore_items(db, items, user)
+    op = None
+    if changed_ids:
+        op = _record_op(
+            db,
+            project_id,
+            user,
+            "restore",
+            {"item_ids": [item.id for item in items], "changed_ids": changed_ids, "restore_state": restore_state},
+        )
+    db.commit()
+    _publish_drive_changed(project_id, changed_ids)
+    schedule_project_reindex(background, project_id)
+    restored = [item for item in items if item.id in set(changed_ids)]
+    return DriveOperationOut(operation_id=op.id if op else None, items=[_item_out(db, item) for item in restored])
 
 
 @router.post("/projects/{project_id}/drive/undo", response_model=DriveOperationOut)
@@ -1268,25 +1475,39 @@ def undo_drive_operation(project_id: str, background: BackgroundTasks, db: Sessi
             ProjectDriveOperation.actor_user_id == user.id,
             ProjectDriveOperation.undone_at.is_(None),
         )
-        .order_by(ProjectDriveOperation.created_at.desc())
+        .order_by(ProjectDriveOperation.created_at.desc(), ProjectDriveOperation.id.desc())
         .first()
     )
     if not op:
         raise HTTPException(status_code=404, detail="no operation to undo")
     payload = json.loads(op.payload_json)
+    changed_ids: list[str] = []
     if op.op_type in {"create", "upload_new", "paste_copy"}:
         items = [_require_item(db, item_id, include_deleted=True) for item_id in payload.get("item_ids", [])]
-        _soft_delete_items(db, items, user)
+        changed_ids = _soft_delete_items(db, items, user)
     elif op.op_type == "replace":
         item = _require_item(db, payload["item_id"], include_deleted=True)
         item.current_version_id = payload.get("previous_version_id")
         item.updated_by_user_id = user.id
+        item.updated_at = datetime.utcnow()
+        changed_ids = [item.id]
     elif op.op_type == "delete":
-        items = [_require_item(db, item_id, include_deleted=True) for item_id in payload.get("item_ids", [])]
-        _restore_items(db, items, user)
+        undo_ids = payload.get("changed_ids")
+        exact = isinstance(undo_ids, list)
+        items = [_require_item(db, item_id, include_deleted=True) for item_id in (undo_ids if exact else payload.get("item_ids", []))]
+        changed_ids, _ = _restore_items(db, items, user, include_descendants=not exact)
     elif op.op_type == "restore":
-        items = [_require_item(db, item_id, include_deleted=True) for item_id in payload.get("item_ids", [])]
-        _soft_delete_items(db, items, user)
+        restore_state = payload.get("restore_state")
+        if isinstance(restore_state, dict):
+            changed_ids = _undo_restore_items(db, restore_state, user)
+        else:
+            undo_ids = payload.get("changed_ids")
+            if isinstance(undo_ids, list):
+                items = [_require_item(db, item_id, include_deleted=True) for item_id in undo_ids]
+                changed_ids = _mark_deleted_items(items, user)
+            else:
+                items = [_require_item(db, item_id, include_deleted=True) for item_id in payload.get("item_ids", [])]
+                changed_ids = _soft_delete_items(db, items, user)
     elif op.op_type == "patch":
         item = _require_item(db, payload["item_id"], include_deleted=True)
         if "old_name" in payload:
@@ -1294,6 +1515,8 @@ def undo_drive_operation(project_id: str, background: BackgroundTasks, db: Sessi
         if "old_parent_id" in payload:
             item.parent_id = payload["old_parent_id"]
         item.updated_by_user_id = user.id
+        item.updated_at = datetime.utcnow()
+        changed_ids = [item.id]
     elif op.op_type == "paste_cut":
         # Newer ops carry `old_state` (parent_id + name) so we can restore
         # any rename that `_unique_name` applied during the cut. Older ops
@@ -1307,11 +1530,13 @@ def undo_drive_operation(project_id: str, background: BackgroundTasks, db: Sessi
             if isinstance(saved, dict) and saved.get("name"):
                 item.name = saved["name"]
             item.updated_by_user_id = user.id
+            item.updated_at = datetime.utcnow()
+            changed_ids.append(item.id)
     else:
         raise HTTPException(status_code=400, detail=f"operation cannot be undone: {op.op_type}")
     op.undone_at = datetime.utcnow()
     db.commit()
-    _publish_drive_changed(project_id, [])
+    _publish_drive_changed(project_id, changed_ids)
     schedule_project_reindex(background, project_id)
     return DriveOperationOut(operation_id=op.id)
 

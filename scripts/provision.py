@@ -3,7 +3,7 @@
 Idempotent: safe to re-run. Performs:
   1. Install uv (per-user) if missing
   2. Install Python 3.12 via uv
-  3. Create /srv/yqgl/{app,data,web,deliveries,uploads,voice,outputs} and chown to mycyg
+  3. Create /srv/yqgl/{app,data,web,downloads,deliveries,uploads,voice,outputs} and chown to mycyg
   4. Create /srv/yqgl/venv (Python 3.12) and install app deps
   5. Install /etc/systemd/system/yqgl-web.service (asr unit installed in M1)
   6. systemctl daemon-reload + enable yqgl-web
@@ -41,7 +41,14 @@ def main() -> None:
         run(client, "~/.local/bin/uv python install 3.12")
 
         print("\n== 3. Create /srv/yqgl tree ==")
-        sudo(client, f"mkdir -p {APP_DIR} {DATA_DIR}/uploads {DATA_DIR}/voice {DATA_DIR}/outputs {DATA_DIR}/deliveries {REMOTE_ROOT}/web/dist")
+        sudo(
+            client,
+            f"mkdir -p {APP_DIR} {DATA_DIR}/uploads {DATA_DIR}/voice {DATA_DIR}/outputs "
+            f"{DATA_DIR}/deliveries {REMOTE_ROOT}/web/releases/bootstrap/assets {REMOTE_ROOT}/downloads && "
+            f"if [ ! -e {REMOTE_ROOT}/web/dist ]; then "
+            f"ln -s {REMOTE_ROOT}/web/releases/bootstrap {REMOTE_ROOT}/web/dist; "
+            "fi",
+        )
         sudo(client, f"chown -R mycyg:mycyg {REMOTE_ROOT}")
 
         print("\n== 4. Create venv + install deps ==")

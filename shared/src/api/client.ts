@@ -133,6 +133,12 @@ export const api = {
       body: JSON.stringify({ item_ids: itemIds }),
     }),
   restoreDriveItem: (itemId: string) => json<DriveItem>(`/api/drive/items/${itemId}/restore`, { method: "POST" }),
+  bulkRestoreDriveItems: (itemIds: string[]) =>
+    json<{ ok: boolean; operation_id?: string | null; items: DriveItem[] }>("/api/drive/bulk-restore", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ item_ids: itemIds }),
+    }),
   undoDrive: (projectId: string) => json<{ ok: boolean; operation_id?: string | null }>(`/api/projects/${projectId}/drive/undo`, { method: "POST" }),
   listDriveComments: (projectId: string, folderId: string | null) =>
     json<DriveComment[]>(`/api/projects/${projectId}/drive/folders/${folderId || "root"}/comments`),

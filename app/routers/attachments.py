@@ -33,6 +33,7 @@ router = APIRouter(prefix="/api", tags=["attachments"])
 
 CHUNK_SIZE = 5 * 1024 * 1024  # 5 MB
 MAX_BYTES = 1024 * 1024 * 1024  # 1 GB
+MAX_PARSE_BYTES = 8 * 1024 * 1024  # keep synchronous MarkItDown parsing off large uploads
 
 
 def _partial_dir(upload_id: str) -> Path:
@@ -63,6 +64,12 @@ def _full_text_path(req_id: str, att_id: str) -> Path:
     d = settings.data_dir / "outputs" / req_id
     d.mkdir(parents=True, exist_ok=True)
     return d / f"{att_id}.txt"
+
+
+def _parse_if_small(filename: str, mime: str | None, path: Path, size: int) -> tuple[str, str]:
+    if size > MAX_PARSE_BYTES or not is_parseable(filename, mime):
+        return "", ""
+    return parse_file(path)
 
 
 def _require_req(db: Session, req_id: str) -> Requirement:
@@ -157,6 +164,12 @@ async def upload_chunk(req_id: str, upload_id: str, idx: int, request: Request,
         except Exception:
             pass
         raise
+    except BaseException:
+        try:
+            target.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
     if written != expected_size:
         target.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=f"chunk size mismatch: got {written}, expected {expected_size}")
@@ -234,7 +247,7 @@ def finalize_upload(
 
     full = ""
     if is_parseable(safe_filename, att.mime):
-        preview, full = parse_file(final_path)
+        preview, full = _parse_if_small(safe_filename, att.mime, final_path, total)
         att.parsed_text = preview or None
 
     db.add(att)
@@ -306,7 +319,7 @@ async def upload_simple(
 
     full = ""
     if is_parseable(safe_filename, att.mime):
-        preview, full = parse_file(final_path)
+        preview, full = _parse_if_small(safe_filename, att.mime, final_path, total)
         att.parsed_text = preview or None
 
     db.add(att)

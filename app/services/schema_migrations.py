@@ -40,6 +40,10 @@ PROJECT_COLUMNS: dict[str, str] = {
     "owner_user_id": "VARCHAR(32)",
 }
 
+MEETING_INSIGHT_COLUMNS: dict[str, str] = {
+    "created_requirement_id": "VARCHAR(32)",
+}
+
 
 def ensure_runtime_schema(engine: Engine) -> None:
     if engine.dialect.name != "sqlite":
@@ -426,6 +430,88 @@ def ensure_runtime_schema(engine: Engine) -> None:
                 FOREIGN KEY(created_requirement_id) REFERENCES requirements (id),
                 FOREIGN KEY(confirmed_by_user_id) REFERENCES users (id)
             )
+        """))
+        meeting_insight_existing = {
+            row[1]
+            for row in conn.execute(text("PRAGMA table_info(meeting_insights)")).fetchall()
+        }
+        for name, ddl in MEETING_INSIGHT_COLUMNS.items():
+            if name not in meeting_insight_existing:
+                conn.execute(text(f"ALTER TABLE meeting_insights ADD COLUMN {name} {ddl}"))
+        conn.execute(text("""
+            UPDATE meeting_insights
+            SET created_requirement_id = (
+                SELECT r.id
+                FROM requirements r
+                WHERE r.source_meeting_id = meeting_insights.meeting_id
+                  AND r.title = meeting_insights.title
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM meeting_insights linked
+                    WHERE linked.created_requirement_id = r.id
+                  )
+                ORDER BY r.created_at ASC, r.id ASC
+                LIMIT 1
+            )
+            WHERE created_requirement_id IS NULL
+              AND kind IN ('new_requirement', 'requirement_change')
+              AND status IN ('confirmed', 'creating_requirement')
+              AND (
+                SELECT COUNT(*)
+                FROM requirements r
+                WHERE r.source_meeting_id = meeting_insights.meeting_id
+                  AND r.title = meeting_insights.title
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM meeting_insights linked
+                    WHERE linked.created_requirement_id = r.id
+                  )
+              ) = 1
+              AND (
+                SELECT COUNT(*)
+                FROM meeting_insights mi
+                WHERE mi.meeting_id = meeting_insights.meeting_id
+                  AND mi.title = meeting_insights.title
+                  AND mi.created_requirement_id IS NULL
+                  AND mi.kind IN ('new_requirement', 'requirement_change')
+                  AND mi.status IN ('confirmed', 'creating_requirement')
+              ) = 1
+        """))
+        conn.execute(text("""
+            UPDATE meeting_insights
+            SET created_requirement_id = (
+                SELECT r.id
+                FROM requirements r
+                WHERE r.source_meeting_id = meeting_insights.meeting_id
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM meeting_insights linked
+                    WHERE linked.created_requirement_id = r.id
+                  )
+                ORDER BY r.created_at ASC, r.id ASC
+                LIMIT 1
+              )
+            WHERE created_requirement_id IS NULL
+              AND kind IN ('new_requirement', 'requirement_change')
+              AND status IN ('confirmed', 'creating_requirement')
+              AND (
+                SELECT COUNT(*)
+                FROM requirements r
+                WHERE r.source_meeting_id = meeting_insights.meeting_id
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM meeting_insights linked
+                    WHERE linked.created_requirement_id = r.id
+                  )
+              ) = 1
+              AND (
+                SELECT COUNT(*)
+                FROM meeting_insights mi
+                WHERE mi.meeting_id = meeting_insights.meeting_id
+                  AND mi.created_requirement_id IS NULL
+                  AND mi.kind IN ('new_requirement', 'requirement_change')
+                  AND mi.status IN ('confirmed', 'creating_requirement')
+              ) = 1
         """))
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_meeting_insights_meeting_id ON meeting_insights (meeting_id)"))
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_meeting_insights_kind ON meeting_insights (kind)"))

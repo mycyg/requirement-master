@@ -26,15 +26,23 @@ try:
     print(f"uploaded {n} files")
 
     print(f"\n== Atomic swap → {REMOTE} ==")
-    # Keep the live path present even if a swap fails. New installs use a
-    # release-dir symlink swap; older servers with a real dist/ directory get
-    # an in-place compatibility refresh so StaticFiles never sees a missing dir.
-    sudo(c, "mkdir -p /srv/yqgl/web/releases && "
-            f"release=/srv/yqgl/web/releases/dist-$(date +%Y%m%d%H%M%S) && "
-            f"mv {REMOTE_STAGE} \"$release\" && "
+    # New installs keep dist/ as a symlink to an immutable release dir, so
+    # updates are an atomic symlink rename. Older servers may still have a real
+    # dist/ directory from pre-release deployments; convert that once by
+    # renaming it aside only after the new release is fully uploaded.
+    sudo(c, "set -euo pipefail; "
+            "mkdir -p /srv/yqgl/web/releases; "
+            f"release=/srv/yqgl/web/releases/dist-$(date +%Y%m%d%H%M%S); "
+            f"mv {REMOTE_STAGE} \"$release\"; "
+            f"ln -sfn \"$release\" {REMOTE}.next; "
             f"if [ -L {REMOTE} ] || [ ! -e {REMOTE} ]; then "
-            f"ln -sfn \"$release\" {REMOTE}.next && mv -Tf {REMOTE}.next {REMOTE}; "
-            f"else mkdir -p {REMOTE} && tar -C \"$release\" -cf - . | tar -C {REMOTE} -xf -; fi && "
+            f"mv -Tf {REMOTE}.next {REMOTE}; "
+            "else "
+            f"backup={REMOTE}.old.$(date +%Y%m%d%H%M%S); "
+            f"mv -T {REMOTE} \"$backup\"; "
+            f"mv -T {REMOTE}.next {REMOTE} || (mv -T \"$backup\" {REMOTE} && exit 1); "
+            "rm -rf \"$backup\"; "
+            "fi; "
             "find /srv/yqgl/web/releases -maxdepth 1 -type d -name 'dist-*' "
             "-printf '%T@ %p\\n' | sort -rn | awk 'NR>5 {print $2}' | xargs -r rm -rf")
     # Clean the .old backup AFTER the swap, in case anything went wrong
@@ -47,5 +55,9 @@ try:
     run(c, "curl -fsS -o /dev/null -w 'health: %{http_code}\\n' http://127.0.0.1:8080/api/health")
     run(c, "curl -fsS -o /dev/null -w 'root: %{http_code}\\n' http://127.0.0.1:8080/")
     run(c, "curl -fsS -o /dev/null -w 'spa /p/123: %{http_code}\\n' http://127.0.0.1:8080/p/123")
+    run(c, "asset=$(find /srv/yqgl/web/dist/assets -type f | head -n 1); "
+           "test -n \"$asset\"; "
+           "curl -fsS -o /dev/null -w 'asset: %{http_code}\\n' "
+           "\"http://127.0.0.1:8080/assets/$(basename \"$asset\")\"")
 finally:
     c.close()

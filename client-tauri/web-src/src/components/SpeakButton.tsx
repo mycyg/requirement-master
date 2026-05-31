@@ -9,6 +9,12 @@ let currentAudioUrl: string | null = null;
 // assign currentAudio after their await resolved, leaving overlapping voices.
 // After the fetch we bail if a newer speak() superseded us.
 let playGeneration = 0;
+const DEFAULT_TTS_TIMEOUT_MS = 60_000;
+
+function ttsTimeoutMs(): number {
+  const value = typeof window === "undefined" ? undefined : Number((window as any).__YQGL_TTS_TIMEOUT_MS__);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : DEFAULT_TTS_TIMEOUT_MS;
+}
 
 function stopCurrent() {
   if (currentAudio) {
@@ -41,22 +47,38 @@ export function SpeakButton({
   const lastTriggerRef = useRef<string | undefined>(undefined);
   const myAudioRef = useRef<HTMLAudioElement | null>(null);
   const aliveRef = useRef(true);
+  const busyRef = useRef(false);
+  const localTokenRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   const speak = async () => {
-    if (!text.trim()) return;
+    if (!text.trim() || !aliveRef.current || busyRef.current) return;
+    const localToken = ++localTokenRef.current;
+    busyRef.current = true;
+    const controller = new AbortController();
+    abortRef.current?.abort();
+    abortRef.current = controller;
+    let timedOut = false;
+    const timeout = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, ttsTimeoutMs());
     setErr(null);
     setBusy(true);
     const myGen = ++playGeneration;
     stopCurrent();
+    setPlaying(false);
+    const isCurrent = () => aliveRef.current && localTokenRef.current === localToken && myGen === playGeneration;
     try {
       const r = await clientFetch("/api/voice/tts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text, voice: settings.ttsVoice }),
+        signal: controller.signal,
       });
       if (!r.ok) throw new Error(`${r.status}: ${(await r.text()).slice(0, 200)}`);
       const blob = await r.blob();
-      if (myGen !== playGeneration || !aliveRef.current) return;
+      if (!isCurrent()) return;
       const url = URL.createObjectURL(blob);
       stopCurrent();
       const a = new Audio(url);
@@ -64,25 +86,48 @@ export function SpeakButton({
       currentAudioUrl = url;
       myAudioRef.current = a;
       a.onended = () => {
-        setPlaying(false);
+        const owned = aliveRef.current && localTokenRef.current === localToken && myAudioRef.current === a;
         URL.revokeObjectURL(url);
         if (currentAudio === a) currentAudio = null;
         if (currentAudioUrl === url) currentAudioUrl = null;
         if (myAudioRef.current === a) myAudioRef.current = null;
+        if (owned) setPlaying(false);
       };
-      a.onpause = () => setPlaying(false);
-      a.onplay = () => setPlaying(true);
+      a.onpause = () => {
+        if (aliveRef.current && localTokenRef.current === localToken && myAudioRef.current === a) setPlaying(false);
+      };
+      a.onplay = () => {
+        if (aliveRef.current && localTokenRef.current === localToken && myAudioRef.current === a) setPlaying(true);
+      };
       await a.play();
     } catch (e: any) {
-      setErr(String(e));
+      if (e?.name === "AbortError" && !timedOut) return;
+      if (isCurrent()) {
+        setErr(timedOut ? "朗读服务响应超时，请稍后重试。" : String(e));
+      }
     } finally {
-      setBusy(false);
+      window.clearTimeout(timeout);
+      if (abortRef.current === controller) abortRef.current = null;
+      if (aliveRef.current && localTokenRef.current === localToken) {
+        busyRef.current = false;
+        setBusy(false);
+      }
     }
   };
 
-  useEffect(() => () => {
-    aliveRef.current = false;
-    if (myAudioRef.current && currentAudio === myAudioRef.current) stopCurrent();
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      abortRef.current?.abort();
+      abortRef.current = null;
+      localTokenRef.current++;
+      busyRef.current = false;
+      lastTriggerRef.current = undefined;
+      setBusy(false);
+      setPlaying(false);
+      if (myAudioRef.current && currentAudio === myAudioRef.current) stopCurrent();
+    };
   }, []);
 
   useEffect(() => {

@@ -50,29 +50,48 @@ async fn poll_reminders(app: &AppHandle, state: &ConfigState) -> anyhow::Result<
             if known_map.contains_key(&key) {
                 continue;
             }
-            let title = r.get("title").and_then(|v| v.as_str()).unwrap_or("DDL").to_string();
-            let req_id = r.get("requirement_id").and_then(|v| v.as_str()).map(String::from);
-            let code = r.get("requirement_code").and_then(|v| v.as_str()).unwrap_or("");
+            let title = r
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("DDL")
+                .to_string();
+            let req_id = r
+                .get("requirement_id")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let code = r
+                .get("requirement_code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let kind = r.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-            let mins = r.get("minutes_until_due").and_then(|v| v.as_i64()).unwrap_or(0);
+            let mins = r
+                .get("minutes_until_due")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
             let body = match kind {
                 "overdue" => format!("{code} 已超过截止时间 {} 分钟", mins.abs()),
                 "due_now" => format!("{code} 现在到截止时间"),
                 _ => format!("{code} 还有 {mins} 分钟到截止时间"),
             };
-            let _ = app.notification().builder()
+            let _ = app
+                .notification()
+                .builder()
                 .title(format!("截止时间：{title}"))
                 .body(body)
                 .show();
-            let _ = app.emit("reminder", serde_json::json!({
-                "kind": kind, "title": title, "requirement_id": req_id,
-            }));
+            let _ = app.emit(
+                "reminder",
+                serde_json::json!({
+                    "kind": kind, "title": title, "requirement_id": req_id,
+                }),
+            );
             new_seen.push((key, serde_json::json!(chrono::Utc::now().to_rfc3339())));
         }
     }
     if !new_seen.is_empty() {
         state.write(|cfg| {
-            let mut map: Map<String, serde_json::Value> = cfg.known_reminders.as_object().cloned().unwrap_or_default();
+            let mut map: Map<String, serde_json::Value> =
+                cfg.known_reminders.as_object().cloned().unwrap_or_default();
             for (key, value) in new_seen {
                 map.insert(key, value);
             }
@@ -87,7 +106,9 @@ async fn poll_notifications(app: &AppHandle, state: &ConfigState) -> anyhow::Res
     let url = http::url(state, "/api/notifications?status=unread");
     let client = http::client(state);
     let resp = http::with_auth(client.get(&url), state).send().await?;
-    if !resp.status().is_success() { return Ok(()); }
+    if !resp.status().is_success() {
+        return Ok(());
+    }
     let list: serde_json::Value = resp.json().await?;
     let known = state.read().known_notifications;
     let known_map = known.as_object().cloned().unwrap_or_default();
@@ -107,12 +128,22 @@ async fn poll_notifications(app: &AppHandle, state: &ConfigState) -> anyhow::Res
             if known_map.contains_key(&key) {
                 continue;
             }
-            let severity = n.get("severity").and_then(|v| v.as_str()).unwrap_or("normal");
+            let severity = n
+                .get("severity")
+                .and_then(|v| v.as_str())
+                .unwrap_or("normal");
             if severity == "high" || severity == "urgent" {
-                let title = n.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let body = n.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let _ = app.notification().builder()
-                    .title(title).body(body).show();
+                let title = n
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let body = n
+                    .get("body")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let _ = app.notification().builder().title(title).body(body).show();
             }
             let _ = app.emit("notification", n.clone());
             new_seen.push((key, serde_json::json!(chrono::Utc::now().to_rfc3339())));
@@ -120,7 +151,11 @@ async fn poll_notifications(app: &AppHandle, state: &ConfigState) -> anyhow::Res
     }
     if !new_seen.is_empty() {
         state.write(|cfg| {
-            let mut map: Map<String, serde_json::Value> = cfg.known_notifications.as_object().cloned().unwrap_or_default();
+            let mut map: Map<String, serde_json::Value> = cfg
+                .known_notifications
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
             for (key, value) in new_seen {
                 map.insert(key, value);
             }
@@ -140,7 +175,10 @@ fn prune_seen_map(map: &mut Map<String, serde_json::Value>, max_entries: usize) 
         .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
         .collect();
     items.sort_by(|a, b| a.1.cmp(&b.1));
-    for (key, _) in items.into_iter().take(map.len().saturating_sub(max_entries)) {
+    for (key, _) in items
+        .into_iter()
+        .take(map.len().saturating_sub(max_entries))
+    {
         map.remove(&key);
     }
 }

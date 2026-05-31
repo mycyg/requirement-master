@@ -38,14 +38,18 @@ jobs:
       # bug (tauri-apps/tauri#13125) we hit on the dev box (repo on D:, temp
       # on C:) — the runner has a single volume.
       - name: Build Windows NSIS installer
-        run: npm run tauri:build --workspace=client-tauri -- --bundles nsis
+        run: |
+          cd client-tauri
+          python ..\scripts\tauri_build_and_stamp.py --bundles nsis
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v7
         with:
-          name: yqgl-client-windows-x64-nsis
+          name: yqgl-client-setup
           if-no-files-found: error
-          path: client-tauri/src-tauri/target/release/bundle/nsis/*-setup.exe
+          path: |
+            client-tauri/src-tauri/target/release/bundle/nsis/*-setup.exe
+            client-tauri/src-tauri/target/release/bundle/nsis/*-setup.exe.source.json
 
       - name: Publish Windows release asset
         if: startsWith(github.ref, 'refs/tags/client-windows-v')
@@ -56,12 +60,15 @@ jobs:
           set -euo pipefail
           setup="$(find client-tauri/src-tauri/target/release/bundle/nsis -name '*-setup.exe' -type f | head -n 1)"
           test -n "$setup"
-          asset="yqgl-client-windows-x64-setup.exe"
+          asset="yqgl-client-setup.exe"
+          sidecar="$setup.source.json"
           cp "$setup" "$asset"
+          cp "$sidecar" "$asset.source.json"
           notes="Tauri v2 Windows x64 NSIS installer (Rust frosted-glass client). Unsigned internal build — SmartScreen may warn on first run: click 'More info' -> 'Run anyway'."
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" "$asset" --clobber
+            gh release upload "$GITHUB_REF_NAME" "$asset.source.json" --clobber
             gh release edit "$GITHUB_REF_NAME" --latest=false
           else
-            gh release create "$GITHUB_REF_NAME" "$asset" --title "$GITHUB_REF_NAME" --notes "$notes" --latest=false
+            gh release create "$GITHUB_REF_NAME" "$asset" "$asset.source.json" --title "$GITHUB_REF_NAME" --notes "$notes" --latest=false
           fi

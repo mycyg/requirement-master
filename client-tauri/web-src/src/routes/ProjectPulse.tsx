@@ -25,6 +25,7 @@ export function ProjectPulse() {
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
+    let alive = true;
     clientFetch("/api/project-health")
       .then(async (r) => {
         if (!r.ok) {
@@ -38,12 +39,15 @@ export function ProjectPulse() {
         return r.json();
       })
       .then((data) => {
+        if (!alive) return;
         setList(Array.isArray(data) ? data : []);
       })
       .catch((e) => {
+        if (!alive) return;
         setErr(String(e));
         setList([]);
       });
+    return () => { alive = false; };
   }, []);
 
   if (!list) return <div className="flex-1 p-6">加载中…</div>;

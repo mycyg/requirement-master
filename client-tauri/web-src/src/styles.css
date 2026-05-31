@@ -26,6 +26,14 @@ body,
   }
 }
 
+.client-onboarding-shell {
+  color: var(--ink);
+  background:
+    radial-gradient(ellipse 68% 52% at 15% 0%, var(--bg-canvas-3) 0%, transparent 62%),
+    radial-gradient(ellipse 56% 48% at 86% 100%, var(--bg-canvas-2) 0%, transparent 58%),
+    var(--bg-canvas);
+}
+
 /* Suppress the default focus halo inside the title-bar drag area */
 [data-tauri-drag-region] {
   -webkit-app-region: drag;

@@ -76,18 +76,18 @@ export const Switch = forwardRef<HTMLInputElement, SwitchProps>(function Switch(
         <input
           ref={ref}
           type="checkbox"
-          className="peer sr-only"
+          className="peer absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0"
           {...rest}
         />
         <span
           className={cn(
-            "absolute inset-0 rounded-full bg-line-strong transition",
+            "pointer-events-none absolute inset-0 rounded-full bg-line-strong transition",
             "peer-checked:bg-accent peer-focus-visible:ring-2 peer-focus-visible:ring-accent/35",
           )}
         />
         <span
           className={cn(
-            "absolute left-0.5 top-1/2 -translate-y-1/2 h-4 w-4 rounded-full bg-white shadow-e1 transition",
+            "pointer-events-none absolute left-0.5 top-1/2 -translate-y-1/2 h-4 w-4 rounded-full bg-white shadow-e1 transition",
             "peer-checked:translate-x-4",
           )}
         />

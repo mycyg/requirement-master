@@ -121,7 +121,7 @@ It drops a 需求管理大师 shortcut in the Start Menu and on the Desktop, wri
 
 **macOS native build** — already published. Just hit the **macOS 客户端** button in the download banner at the top of the web app. Windows folks click Windows, Mac folks click macOS; stop shoving `.exe` files into a Mac and chanting incantations.
 
-> The macOS build is **Universal** (Apple Silicon + Intel), cross-compiled on a macOS runner in GitHub Actions (a Windows box can't produce it — Apple's toolchain insists on running on a Mac). Latest: Release [`client-macos-v0.3.1`](https://github.com/mycyg/requirement-master/releases/tag/client-macos-v0.3.1).
+> The macOS build is **Universal** (Apple Silicon + Intel), cross-compiled on a macOS runner in GitHub Actions (a Windows box can't produce it — Apple's toolchain insists on running on a Mac). The current download banner defaults to Release [`client-macos-v0.3.3`](https://github.com/mycyg/requirement-master/releases/tag/client-macos-v0.3.3).
 > ⚠️ It's an **unsigned test build** — Gatekeeper blocks the first open, so **right-click → Open** for internal testing. Want a frictionless double-click? That takes a paid Apple Developer signature + notarization. The Apple tax — you know the deal.
 
 **Linux / macOS helper script:**
@@ -166,21 +166,27 @@ npm run dev --workspace=client-tauri -- --host 127.0.0.1 --port 5174
 # backend smoke (no LLM, full workflow on a temp SQLite)
 python scripts\smoke_workflow.py
 
-# full build (shared + web + client webview, incl. tsc typecheck)
+# web build (shared + browser app, incl. tsc typecheck)
 npm run build
 
-# web E2E (spins its own backend)
-cd web; npx playwright test --project=chromium
+# desktop webview build (Vite/React)
+npm run build --workspace=client-tauri
 
-# only if you touched the Rust client
-cargo check --manifest-path client-tauri\src-tauri\Cargo.toml
+# web E2E (spins its own backend)
+npm run e2e --workspace=web -- --project=chromium
+
+# run at least cargo check when Rust sources changed
+cargo check --manifest-path client-tauri\src-tauri\Cargo.toml --locked
+
+# rebuild before publishing the Windows installer; client-tauri/** or shared/src/** changes make it stale
 npm run tauri:build --workspace=client-tauri
 ```
 
 macOS Universal build (runs on a macOS CI runner):
 
 ```bash
-npm run tauri:build --workspace=client-tauri -- \
+cd client-tauri
+python ../scripts/tauri_build_and_stamp.py \
   --bundles dmg,app \
   --target universal-apple-darwin \
   --no-sign
@@ -190,9 +196,13 @@ npm run tauri:build --workspace=client-tauri -- \
 
 ```powershell
 npm run build
-python scripts\deploy.py        # backend app/ + restart yqgl-web
+npm run build --workspace=client-tauri
+# Required before scripts\deploy.py: build a fresh Windows installer and sidecar
+npm run tauri:build --workspace=client-tauri
+# If no fresh installer exists, deploy.py fails before connecting to the server
+python scripts\deploy.py        # backs up /srv/yqgl/data, then uploads app/client + restarts yqgl-web
 python scripts\deploy_web.py    # atomic web/dist swap, zero 404 window
-curl http://192.168.5.53:8080/api/health
+curl -f http://192.168.5.53:8080/api/health
 ```
 
 All three remote services should be active + enabled:
@@ -209,7 +219,7 @@ All three remote services should be active + enabled:
 app/                  FastAPI backend: models, routes, permissions, services
 web/                  browser dispatch + admin app (React + strict TS)
 client-tauri/         Rust + Tauri v2 frosted-glass desktop (src-tauri = Rust, web-src = its webview)
-client/               one-liner install, launch scripts, legacy-tray compat
+client/               one-liner install scripts; deploy.py mirrors the Rust/Tauri installer to /downloads
 shared/               shared frontend lib: UI / types / API client
 scripts/              deploy, smoke, E2E, install verification
 systemd/              yqgl-web / yqgl-asr / yqgl-tts unit files

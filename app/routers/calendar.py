@@ -109,17 +109,16 @@ def list_events(
     if start:
         q = q.filter(ScheduleEvent.end_at >= start)
     if end:
-        q = q.filter(ScheduleEvent.start_at.is_(None) | (ScheduleEvent.start_at <= end))
-        q = q.filter(ScheduleEvent.end_at <= end)
+        q = q.filter(ScheduleEvent.start_at.is_(None) | (ScheduleEvent.start_at < end))
+    if mine:
+        q = q.filter(or_(
+            ScheduleEvent.created_by_user_id == user.id,
+            ScheduleEvent.participant_user_ids_json.like(f'%"{user.id}"%'),
+        ))
     # All visibility filtering (project-active + private-requirement access)
     # is done in SQL above; no need for an N+1 post-filter loop that requeries
     # Project/Requirement once per event row.
     rows = q.order_by(ScheduleEvent.end_at.asc()).limit(500).all()
-    if mine:
-        rows = [
-            ev for ev in rows
-            if ev.created_by_user_id == user.id or user.id in decode_participants(ev.participant_user_ids_json)
-        ]
     return [_event_out(ev) for ev in rows]
 
 

@@ -24,6 +24,8 @@ STATUS_PROGRESS = {
     "cancelled": ("已取消", 0),
 }
 
+STATUS_REGRESSION_ALLOWED = {"revision_requested", "delivery_doc_pending", "cancelled"}
+
 
 def ensure_workspace(db: Session, req: Requirement, user: User) -> RequirementWorkspace:
     workspace = (
@@ -90,7 +92,7 @@ def sync_workspace_to_status(db: Session, req: Requirement, actor: User) -> None
     phase, progress = phase_progress
     ensure_workspaces_for_assignments(db, req)
     for workspace in list(req.workspaces):
-        if req.status != "cancelled" and workspace.progress_percent > progress:
+        if req.status not in STATUS_REGRESSION_ALLOWED and workspace.progress_percent > progress:
             continue
         workspace.phase = phase
         workspace.progress_percent = progress

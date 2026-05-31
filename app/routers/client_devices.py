@@ -58,6 +58,13 @@ def list_my_client_devices(
     return [_out(row) for row in rows]
 
 
+@router.get("/current", response_model=ClientDeviceOut)
+def get_current_client_device(
+    device: ClientDevice = Depends(current_client_device),
+) -> ClientDeviceOut:
+    return _out(device)
+
+
 @router.post("/{device_id}/revoke", response_model=ClientDeviceOut)
 def revoke_client_device(
     device_id: str,

@@ -33,20 +33,26 @@ $config = @{
   client_token       = ""
   client_device_id   = ""
   client_device_name = "$env:COMPUTERNAME"
-  project_save_root  = "D:\YQGL-Work"
-  sync_root          = "D:\YQGL-Work"
-  drive_sync_root    = "D:\YQGL-Work\ProjectDrive"
+  project_save_root  = "D:\工作需求"
+  sync_root          = "D:\工作需求"
+  drive_sync_root    = "D:\工作需求\项目网盘"
   drive_sync_enabled = $false
   drive_sync_mode    = "download"
   availability_status = "free"
   availability_text  = ""
 } | ConvertTo-Json -Depth 5
-$config | Out-File -Encoding utf8 (Join-Path $appDir "config.json")
+$configPath = Join-Path $appDir "config.json"
+$utf8NoBom = New-Object System.Text.UTF8Encoding -ArgumentList $false
+[System.IO.File]::WriteAllText($configPath, $config, $utf8NoBom)
 
 # 3) Run the installer.
 #    Tauri NSIS installs per-user (no admin), creates Start Menu + desktop
 #    shortcuts. Pass /S for an unattended install when YQGL_SILENT=1.
 Write-Host "安装中 ..."
+if ($env:YQGL_SKIP_INSTALL -eq "1") {
+  Write-Host "已跳过安装执行（YQGL_SKIP_INSTALL=1，仅用于 smoke）。"
+  exit 0
+}
 if ($env:YQGL_SILENT -eq "1") {
   Start-Process -FilePath $tmp -ArgumentList "/S" -Wait
 } else {

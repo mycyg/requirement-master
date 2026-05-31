@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Navigate, Route, Routes, useNavigate } from "react-router-dom";
 import {
   ToastHost,
@@ -98,6 +98,7 @@ export function App() {
   const { setSpace } = useSpace();
   const [cfg, setCfg] = useState<Cfg | null>(null);
   const [sseConnected, setSseConnected] = useState(false);
+  const authBootstrapRef = useRef(false);
   // Welcome tour state — auto-fires the first time a fully-onboarded
   // user reaches the main shell. `markTourSeen` persists to localStorage
   // so subsequent launches skip it. Triggered manually from a future
@@ -121,6 +122,8 @@ export function App() {
   }, [setSpace]);
 
   useEffect(() => {
+    if (authBootstrapRef.current) return;
+    authBootstrapRef.current = true;
     if (!isTauri()) {
       // Browser-only dev mode: skip onboarding, go straight to Hub. Useful for `npm run dev`.
       setCfg({ nickname: "dev", cookie_token: "x", client_token: "x" });
@@ -136,19 +139,21 @@ export function App() {
       // cookie jar is *always* empty after process restart (it's in-memory
       // only), so we can't trust `cookie_token` as a signal — it's just a
       // sentinel marking "user has onboarded before". identify is idempotent
-      // (same nickname → same user_id), and register_device returns the
-      // existing token if the device record already exists.
+      // (same nickname → same user_id), and register_device refreshes the
+      // worker token for the server currently configured on this machine.
       if (initial.nickname) {
         try {
           await invoke("identify", { nickname: initial.nickname });
-          if (!initial.client_token) {
+          const deviceOk = initial.client_token
+            ? await invoke<boolean>("validate_device").catch(() => false)
+            : false;
+          if (!deviceOk) {
             await invoke("register_device", { deviceName: window.navigator.platform || "tauri" });
           }
           await invoke("set_config", { patch: { cookie_token: "session" } });
-          // The cached config used by clientFetch may still hold the EMPTY
-          // client_token captured by the very first ensureCfg call earlier
-          // in this effect (before register_device ran). Invalidate so the
-          // next /api/* call picks up the fresh token from disk.
+          // The cached config used by clientFetch may still hold an empty or
+          // endpoint-stale client_token captured before register_device ran.
+          // Invalidate so the next /api/* call picks up the fresh token.
           resetClientTokenCache();
           const fresh = await invoke<Cfg>("get_config");
           setCfg(fresh);
@@ -180,8 +185,24 @@ export function App() {
       toast({ title: "选择项目后点页内「同步」按钮", tone: "info" });
       nav("/p");
     } else if (p?.action === "do_deliver") {
-      toast({ title: "在需求详情页点「交付」", tone: "info" });
-      nav("/inbox");
+      toast({ title: "打开我的工单，进入详情后交付", tone: "info" });
+      setSpace("work");
+      nav("/?tab=mine");
+    } else if (p?.action === "avail_custom") {
+      toast({ title: "在设置里调整自定义接单状态", tone: "info" });
+      nav("/settings");
+    } else if (p?.action === "availability_saving") {
+      toast({ title: "正在更新接单状态…", tone: "info" });
+    } else if (p?.action === "availability_saved") {
+      toast({ title: "接单状态已更新", tone: "success" });
+    } else if (p?.action === "availability_error") {
+      toast({ title: "接单状态更新失败", description: String(p?.message || ""), tone: "error" });
+    } else if (p?.action === "drive_sync_mode_saved") {
+      toast({ title: p?.enabled ? "网盘同步已设为仅下载" : "网盘同步已关闭", tone: "success" });
+    } else if (p?.action === "drive_sync_pause_saved") {
+      toast({ title: p?.paused ? "网盘同步已暂停" : "网盘同步已恢复", tone: "success" });
+    } else if (p?.action === "drive_sync_error") {
+      toast({ title: "网盘同步设置失败", description: String(p?.message || ""), tone: "error" });
     }
   });
 
@@ -236,6 +257,13 @@ export function App() {
     refreshUnreadBadge();
   }, [cfg?.client_token]);
 
+  const finishOnboarding = async () => {
+    resetClientTokenCache();
+    const fresh = await invoke<Cfg>("get_config");
+    setCfg(fresh);
+    nav("/", { replace: true });
+  };
+
   if (!cfg) {
     return (
       <div className="min-h-screen grid place-items-center text-ink-muted">正在加载客户端…</div>
@@ -267,7 +295,7 @@ export function App() {
       />
       {needsOnboarding ? (
         <Routes>
-          <Route path="/onboarding" element={<Onboarding />} />
+          <Route path="/onboarding" element={<Onboarding onComplete={finishOnboarding} />} />
           <Route path="*" element={<Navigate to="/onboarding" replace />} />
         </Routes>
       ) : (

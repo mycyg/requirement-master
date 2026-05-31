@@ -20,6 +20,10 @@ import type {
 import { invoke, clientFetch } from "@/lib/tauri";
 import { VoiceButton } from "@/components/VoiceButton";
 import { SpeakButton } from "@/components/SpeakButton";
+import {
+  hasActiveManualAttachmentUpload,
+  useManualAttachmentUploadBusy,
+} from "@/components/FileAttachRail";
 
 /**
  * 派活 Space 的 AI 澄清页面 — 移植自 [web/src/pages/Clarify.tsx] but Aurora-Glass
@@ -53,55 +57,165 @@ export function Clarify() {
   const [req, setReq] = useState<Requirement | null>(null);
   const [history, setHistory] = useState<StoredChatMessage[]>([]);
   const [loaded, setLoaded] = useState(false);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
+  const [streamActionBusy, setStreamActionBusy] = useState(false);
   const autoStartedRef = useRef<string | null>(null);
+  const streamActionBusyRef = useRef(false);
+  const reqIdRef = useRef(reqId);
+  const refreshSeqRef = useRef(0);
+  const streamActionTokenRef = useRef(0);
+  const mountedRef = useRef(true);
+  const manualAttachmentBusy = useManualAttachmentUploadBusy(reqId);
 
   // Tauri client's clientFetch handles base-URL + token. Pass to the shared
   // hook so SSE works inside the webview.
   const stream = useChatStream(reqId, clientFetch);
 
+  const routeMatchesReq = (targetReqId: string) => {
+    const hashPath = window.location.hash.replace(/^#/, "").split("?")[0];
+    return hashPath === `/r/${targetReqId}/clarify`;
+  };
+  const isCurrentReq = (targetReqId: string) =>
+    mountedRef.current && reqIdRef.current === targetReqId && routeMatchesReq(targetReqId);
+
+  const beginStreamAction = (targetReqId: string) => {
+    const token = ++streamActionTokenRef.current;
+    streamActionBusyRef.current = true;
+    setStreamActionBusy(true);
+    return () => isCurrentReq(targetReqId) && streamActionTokenRef.current === token;
+  };
+
+  const blockIfAttachmentUploading = (targetReqId: string) => {
+    if (!hasActiveManualAttachmentUpload(targetReqId)) return false;
+    toast({ title: "附件还在上传中", description: "等上传完成后再让 AI 处理，避免漏文件。", tone: "warn" });
+    return true;
+  };
+
+  const finishStreamAction = (isCurrent: () => boolean) => {
+    if (!isCurrent()) return;
+    streamActionBusyRef.current = false;
+    setStreamActionBusy(false);
+  };
+
   const refresh = async () => {
-    if (!reqId) return;
+    const targetReqId = reqId;
+    if (!targetReqId) return;
+    const seq = ++refreshSeqRef.current;
+    setLoadErr(null);
     try {
       const [r, h] = await Promise.all([
-        invoke<Requirement>("get_requirement", { reqId }),
-        invoke<StoredChatMessage[]>("chat_messages", { reqId }),
+        invoke<Requirement>("get_requirement", { reqId: targetReqId }),
+        invoke<StoredChatMessage[]>("chat_messages", { reqId: targetReqId }),
       ]);
+      if (!mountedRef.current || seq !== refreshSeqRef.current || reqIdRef.current !== targetReqId) return;
       setReq(r);
       setHistory(h);
       setLoaded(true);
+      setLoadErr(null);
     } catch (e: any) {
-      toast({ title: "加载失败", description: String(e), tone: "error" });
+      if (!mountedRef.current || seq !== refreshSeqRef.current || reqIdRef.current !== targetReqId) return;
+      const message = String(e);
+      setLoaded(false);
+      setLoadErr(message);
+      toast({ title: "加载失败", description: message, tone: "error" });
     }
   };
 
-  useEffect(() => { refresh(); /* eslint-disable-next-line */ }, [reqId]);
-  useEffect(() => { autoStartedRef.current = null; }, [reqId]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      refreshSeqRef.current++;
+      streamActionTokenRef.current++;
+      streamActionBusyRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    reqIdRef.current = reqId;
+    refreshSeqRef.current++;
+    streamActionTokenRef.current++;
+    setReq(null);
+    setHistory([]);
+    setLoaded(false);
+    setLoadErr(null);
+    autoStartedRef.current = null;
+    streamActionBusyRef.current = false;
+    setStreamActionBusy(false);
+    refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reqId]);
   useEffect(() => { if (stream.done) refresh(); /* eslint-disable-next-line */ }, [stream.done]);
 
   // Auto-start first turn if nothing in history and status is draft/clarifying.
   useEffect(() => {
-    if (!req || !loaded) return;
+    if (!req || !loaded || req.id !== reqId || !isCurrentReq(req.id)) return;
     if (stream.running || stream.parsed) return;
     if (history.length > 0) return;
     if (req.status !== "draft" && req.status !== "clarifying") return;
     if (autoStartedRef.current === req.id) return;
+    if (streamActionBusyRef.current) return;
+    if (manualAttachmentBusy || hasActiveManualAttachmentUpload(req.id)) return;
     autoStartedRef.current = req.id;
-    stream.run({ force_summarize: false });
+    const isCurrent = beginStreamAction(req.id);
+    stream.run({ force_summarize: false })
+      .finally(() => finishStreamAction(isCurrent));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [req, loaded, history.length, stream.running, stream.parsed]);
+  }, [req, loaded, history.length, stream.running, stream.parsed, manualAttachmentBusy]);
 
   const answer = async (body: { selected_option_key?: string; other_text?: string; text?: string }) => {
-    await invoke("post_chat_answer", { reqId, body });
-    stream.reset();
-    await stream.run({ force_summarize: false });
+    if (streamActionBusyRef.current) return;
+    const targetReqId = req?.id || "";
+    if (!targetReqId || !isCurrentReq(targetReqId)) return;
+    if (blockIfAttachmentUploading(targetReqId)) return;
+    const isCurrent = beginStreamAction(targetReqId);
+    try {
+      await invoke("post_chat_answer", { reqId: targetReqId, body });
+      if (!isCurrent()) return;
+      stream.reset();
+      await stream.run({ force_summarize: false });
+    } finally {
+      finishStreamAction(isCurrent);
+    }
   };
 
   const forceSummarize = async () => {
-    stream.reset();
-    await stream.run({ force_summarize: true });
+    if (streamActionBusyRef.current || stream.running) return;
+    const targetReqId = req?.id || "";
+    if (!targetReqId || !isCurrentReq(targetReqId)) return;
+    if (blockIfAttachmentUploading(targetReqId)) return;
+    const isCurrent = beginStreamAction(targetReqId);
+    try {
+      stream.reset();
+      await stream.run({ force_summarize: true });
+    } finally {
+      finishStreamAction(isCurrent);
+    }
   };
 
-  if (!req) {
+  if (loadErr) {
+    return (
+      <div className="flex-1 overflow-auto p-6">
+        <div className="max-w-3xl mx-auto">
+          <Card variant="glass-strong" padding="lg">
+            <div className="flex items-start gap-3">
+              <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-error" />
+              <div className="min-w-0 flex-1">
+                <h1 className="text-h3 text-ink">加载澄清页失败</h1>
+                <p className="mt-2 break-words text-body-sm text-ink-muted">{loadErr}</p>
+                <div className="mt-4 flex flex-wrap gap-2">
+                  <Button variant="accent" onClick={() => refresh()}>重试</Button>
+                  <Button variant="ghost" onClick={() => nav("/")}>返回工作台</Button>
+                </div>
+              </div>
+            </div>
+          </Card>
+        </div>
+      </div>
+    );
+  }
+
+  if (!req || req.id !== reqId || !loaded) {
     return <div className="flex-1 p-6 text-ink-muted">加载中…</div>;
   }
 
@@ -138,7 +252,14 @@ export function Clarify() {
               <div className="mt-2"><StatusBadge status={req.status} size="sm" /></div>
             </div>
             {canRequestSummary && !stream.running && (
-              <Button variant="ghost" size="sm" onClick={forceSummarize} leftIcon={<FileText className="h-3.5 w-3.5" />}>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={forceSummarize}
+                disabled={streamActionBusy || manualAttachmentBusy}
+                loading={streamActionBusy}
+                leftIcon={<FileText className="h-3.5 w-3.5" />}
+              >
                 够了，直接总结
               </Button>
             )}
@@ -165,8 +286,9 @@ export function Clarify() {
                   key={parsedKey(activeParsed)}
                   payload={activeParsed.payload}
                   dueAt={req.due_at}
-                  reqId={reqId}
-                  onDone={() => nav(`/r/${reqId}`)}
+                  reqId={req.id}
+                  isCurrentReq={() => isCurrentReq(req.id)}
+                  onDone={() => { if (isCurrentReq(req.id)) nav(`/r/${req.id}`); }}
                 />
               : <QuestionCard key={parsedKey(activeParsed)} parsed={activeParsed} onAnswer={answer} />
           )}
@@ -245,13 +367,15 @@ function QuestionCard({ parsed, onAnswer }: { parsed: AgentParsed; onAnswer: (b:
   const [open, setOpen] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const busyRef = useRef(false);
 
   const submit = async (body: any) => {
-    if (busy) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true); setErr(null);
     try { await onAnswer(body); }
     catch (e: any) { setErr(String(e)); }
-    finally { setBusy(false); }
+    finally { busyRef.current = false; setBusy(false); }
   };
 
   if (parsed.action === "ask_choice") {
@@ -354,40 +478,74 @@ function SummaryCard({
   payload,
   dueAt,
   reqId,
+  isCurrentReq,
   onDone,
 }: {
   payload: SummarizePayload;
   dueAt?: string | null;
   reqId: string;
+  isCurrentReq: () => boolean;
   onDone: () => void;
 }) {
   const [tryAi, setTryAi] = useState<boolean | null>(null);
   const [ddl, setDdl] = useState(toLocalInput(dueAt));
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const busyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const actionTokenRef = useRef(0);
+  const manualAttachmentBusy = useManualAttachmentUploadBusy(reqId);
 
   const recommended = !!payload.ai_doable;
   const finalTryAi = tryAi === null ? recommended : tryAi;
 
-  const deliver = async () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    busyRef.current = false;
+    setBusy(false);
     setErr(null);
+    return () => {
+      mountedRef.current = false;
+      actionTokenRef.current++;
+    };
+  }, [reqId]);
+
+  const deliver = async () => {
+    if (busyRef.current) return;
+    setErr(null);
+    if (!isCurrentReq()) return;
     if (!ddl) { setErr("请先填截止时间"); return; }
+    if (hasActiveManualAttachmentUpload(reqId)) {
+      setErr("附件还在上传中，完成后再投递，避免漏文件。");
+      return;
+    }
+    const token = ++actionTokenRef.current;
+    const isCurrent = () => mountedRef.current && actionTokenRef.current === token && isCurrentReq();
+    busyRef.current = true;
     setBusy(true);
     try {
       // 1. Confirm/update due date
       await invoke("patch_schedule", { reqId, body: { start_at: null, due_at: new Date(ddl).toISOString() } });
+      if (!isCurrent()) return;
       // 2. submit OR auto_process
       if (finalTryAi) {
         await invoke("auto_process", { reqId });
+        if (!isCurrent()) return;
         toast({ title: "AI 助理已开始处理", description: "完成后你会收到通知", tone: "accent" });
       } else {
         await invoke("submit_requirement", { reqId });
+        if (!isCurrent()) return;
         toast({ title: "已投递", description: "等接单人接走", tone: "success" });
       }
       onDone();
     } catch (e: any) {
-      setErr(String(e));
-    } finally { setBusy(false); }
+      if (isCurrent()) setErr(String(e));
+    } finally {
+      if (isCurrent()) {
+        busyRef.current = false;
+        setBusy(false);
+      }
+    }
   };
 
   return (
@@ -443,10 +601,11 @@ function SummaryCard({
         <Button
           variant="accent"
           loading={busy}
+          disabled={busy || manualAttachmentBusy}
           leftIcon={finalTryAi ? <Bot className="h-4 w-4" /> : <FileText className="h-4 w-4" />}
           onClick={deliver}
         >
-          {finalTryAi ? "让 AI 助理先试" : "投递给负责人"}
+          {manualAttachmentBusy ? "附件上传中" : finalTryAi ? "让 AI 助理先试" : "投递给负责人"}
         </Button>
       </div>
 

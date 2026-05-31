@@ -1,8 +1,16 @@
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from auth import current_user, get_or_create_user, issue_cookie, optional_current_user
+from auth import (
+    LOCAL_CLIENT_HEADER,
+    current_user,
+    forget_presented_client_token,
+    forget_user_cookie,
+    get_or_create_user,
+    issue_cookie,
+    optional_current_user,
+)
 from db import get_db
 from models import User
 from services.presence import forget_user
@@ -36,6 +44,8 @@ class IdentifyOut(BaseModel):
     nickname: str
     created: bool
     is_admin: bool = False
+    availability_status: str = "free"
+    availability_text: str | None = None
 
 
 @router.post("/identify", response_model=IdentifyOut)
@@ -57,6 +67,8 @@ def identify(
     return IdentifyOut(
         id=user.id, nickname=user.nickname, created=created,
         is_admin=bool(getattr(user, "is_admin", False)),
+        availability_status=user.availability_status or "free",
+        availability_text=user.availability_text,
     )
 
 
@@ -67,11 +79,23 @@ def me(user: User | None = Depends(optional_current_user)) -> IdentifyOut | None
     return IdentifyOut(
         id=user.id, nickname=user.display_name, created=False,
         is_admin=bool(getattr(user, "is_admin", False)),
+        availability_status=user.availability_status or "free",
+        availability_text=user.availability_text,
     )
 
 
 @router.post("/logout")
-def logout(response: Response, user: User = Depends(current_user)) -> dict:
+def logout(
+    response: Response,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+    x_yqgl_client_token: str | None = Header(default=None, alias=LOCAL_CLIENT_HEADER),
+) -> dict:
+    forget_user_cookie(db, user)
+    revoked_user_id = forget_presented_client_token(db, x_yqgl_client_token)
+    db.commit()
     response.delete_cookie("yqgl_id")
     forget_user(user.id)
+    if revoked_user_id and revoked_user_id != user.id:
+        forget_user(revoked_user_id)
     return {"ok": True}

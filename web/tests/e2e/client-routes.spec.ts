@@ -5,6 +5,8 @@
  * — that way HashRouter sees a real popstate and React re-renders the route
  * instead of reloading the whole bundle (which we observed renders blank for
  * non-default hashes when started from a fresh document).
+ * Onboarding is covered separately with an unauthenticated mock config; an
+ * authenticated session intentionally redirects `#/onboarding` back to Hub.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -23,7 +25,6 @@ const ROUTES: { hash: string; file: string }[] = [
   { hash: "#/me/calendar",   file: "05-my-calendar" },
   { hash: "#/me/knowledge",  file: "06-knowledge" },
   { hash: "#/me/pulse",      file: "07-project-pulse" },
-  { hash: "#/onboarding",    file: "08-onboarding" },
 ];
 
 async function shoot(page: Page, name: string) {
@@ -49,7 +50,7 @@ async function skipOnboarding(page: Page) {
 test.use({ baseURL: CLIENT_BASE, viewport: { width: 1280, height: 800 } });
 test.skip(process.env.YQGL_CLIENT_E2E !== "1", "requires client-tauri dev server; run with YQGL_CLIENT_E2E=1");
 
-test("客户端 9 个路由：light + dark 截图", async ({ page }) => {
+test("客户端 7 个主路由：light + dark 截图", async ({ page }) => {
   const clientToken = "mock-client-token";
 
   // Mock Tauri invoke so React components don't throw.
@@ -141,4 +142,47 @@ test("客户端 9 个路由：light + dark 截图", async ({ page }) => {
       await shoot(page, `${r.file}.${theme}.png`);
     }
   }
+});
+
+test("客户端 Onboarding：light + dark 截图", async ({ page }) => {
+  await page.addInitScript(() => {
+    (window as any).__TAURI_INTERNALS__ = {};
+    (window as any).__YQGL_MOCK_INVOKE__ = async (cmd: string) => {
+      if (cmd === "get_config") {
+        return {
+          server_ip: "",
+          server_port: 8080,
+          nickname: "",
+          cookie_token: "",
+          client_token: "",
+          sync_root: "D:\\工作需求",
+          drive_sync_root: "D:\\工作需求\\项目网盘",
+          drive_sync_enabled: false,
+          drive_sync_mode: "download",
+          drive_sync_paused: false,
+          availability_status: "free",
+          availability_text: null,
+          reminder_offsets_minutes: [1440, 120, 0],
+        };
+      }
+      if (cmd === "set_config") return {};
+      if (cmd === "test_server") return { ok: true, status: 200 };
+      if (cmd === "identify") return { id: "fake", nickname: "小光" };
+      if (cmd === "register_device") return { token: "mock-client-token", device_name: "mock" };
+      return {};
+    };
+  });
+
+  await page.goto(`${CLIENT_BASE}/#/onboarding`);
+  await page.waitForLoadState("domcontentloaded");
+  await page.locator("input").first().fill("192.168.5.53");
+  await page.waitForTimeout(400);
+  await shoot(page, "08-onboarding.light.png");
+
+  await page.evaluate(() => {
+    document.documentElement.setAttribute("data-theme", "dark");
+    localStorage.setItem("yqgl.theme", "dark");
+  });
+  await page.waitForTimeout(300);
+  await shoot(page, "08-onboarding.dark.png");
 });

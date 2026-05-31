@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Loader2, Mic, Square } from "lucide-react";
 
 /**
@@ -16,6 +16,9 @@ export function VoiceButton({ onText }: { onText: (text: string) => void }) {
   const mediaRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const streamRef = useRef<MediaStream | null>(null);
+  const startBusyRef = useRef(false);
+  const aliveRef = useRef(true);
+  const transcribeGenRef = useRef(0);
   // Monotonic press generation. getUserMedia can take seconds (permission
   // prompt); a boolean "is recording wanted" flag CANNOT tell which press a
   // resolving stream belongs to — rapid press→release→press let the first
@@ -26,13 +29,17 @@ export function VoiceButton({ onText }: { onText: (text: string) => void }) {
   const recordGenRef = useRef(0);
 
   const start = async () => {
+    if (!aliveRef.current) return;
+    if (startBusyRef.current || busy || recording || mediaRef.current || streamRef.current) return;
+    startBusyRef.current = true;
     setErr(null);
     const myGen = ++recordGenRef.current;
+    let stream: MediaStream | null = null;
     try {
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error("当前浏览器不支持录音");
       }
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (myGen !== recordGenRef.current) {
         // Superseded by a release or a newer press during the prompt — close
         // THIS stream so it never becomes an unstoppable hot mic.
@@ -40,12 +47,25 @@ export function VoiceButton({ onText }: { onText: (text: string) => void }) {
         return;
       }
       streamRef.current = stream;
-      const mr = new MediaRecorder(stream, { mimeType: "audio/webm;codecs=opus" });
+      const activeStream = stream;
+      const preferredMime = "audio/webm;codecs=opus";
+      const canUsePreferredMime =
+        typeof MediaRecorder !== "undefined" &&
+        typeof MediaRecorder.isTypeSupported === "function" &&
+        MediaRecorder.isTypeSupported(preferredMime);
+      const options = canUsePreferredMime
+        ? { mimeType: preferredMime }
+        : undefined;
+      const mr = new MediaRecorder(activeStream, options);
+      const transcribeGen = ++transcribeGenRef.current;
       chunksRef.current = [];
       mr.ondataavailable = (e) => { if (e.data.size > 0) chunksRef.current.push(e.data); };
       mr.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop());
-        if (streamRef.current === stream) streamRef.current = null;
+        startBusyRef.current = false;
+        activeStream.getTracks().forEach((t) => t.stop());
+        if (streamRef.current === activeStream) streamRef.current = null;
+        const isCurrentTranscribe = () => aliveRef.current && transcribeGenRef.current === transcribeGen;
+        if (!isCurrentTranscribe()) return;
         const blob = new Blob(chunksRef.current, { type: "audio/webm" });
         setBusy(true);
         try {
@@ -58,23 +78,28 @@ export function VoiceButton({ onText }: { onText: (text: string) => void }) {
           });
           if (!r.ok) throw new Error(`${r.status}: ${(await r.text()).slice(0, 200)}`);
           const data = await r.json() as { text: string };
-          if (data.text) onText(data.text);
+          if (isCurrentTranscribe() && data.text) onText(data.text);
         } catch (e: any) {
-          setErr(String(e));
+          if (isCurrentTranscribe()) setErr(String(e));
         } finally {
-          setBusy(false);
+          if (isCurrentTranscribe()) setBusy(false);
         }
       };
       mr.start();
       mediaRef.current = mr;
       setRecording(true);
     } catch (e: any) {
-      if (myGen === recordGenRef.current) setErr(String(e));
+      if (streamRef.current === stream) streamRef.current = null;
+      stream?.getTracks().forEach((t) => t.stop());
+      if (aliveRef.current && myGen === recordGenRef.current) setErr(String(e));
+    } finally {
+      if (!mediaRef.current) startBusyRef.current = false;
     }
   };
 
   const stop = () => {
     recordGenRef.current++;  // supersede any in-flight start()
+    startBusyRef.current = false;
     if (mediaRef.current) {
       mediaRef.current.stop();  // onstop releases the stream tracks
       mediaRef.current = null;
@@ -87,13 +112,32 @@ export function VoiceButton({ onText }: { onText: (text: string) => void }) {
     setRecording(false);
   };
 
+  const onKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key !== " " && e.key !== "Enter") return;
+    e.preventDefault();
+    if (!recording && !busy && !e.repeat) void start();
+  };
+
+  const onKeyUp = (e: KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key !== " " && e.key !== "Enter") return;
+    e.preventDefault();
+    stop();
+  };
+
   // Unmount: supersede any in-flight start(), stop any active recorder, and
   // release mic tracks so navigating away mid-record never leaves the mic open.
-  useEffect(() => () => {
-    recordGenRef.current++;
-    try { mediaRef.current?.stop(); } catch { /* ignore */ }
-    streamRef.current?.getTracks().forEach((t) => t.stop());
-    streamRef.current = null;
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      recordGenRef.current++;
+      transcribeGenRef.current++;
+      startBusyRef.current = false;
+      try { mediaRef.current?.stop(); } catch { /* ignore */ }
+      mediaRef.current = null;
+      streamRef.current?.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    };
   }, []);
 
   return (
@@ -104,10 +148,14 @@ export function VoiceButton({ onText }: { onText: (text: string) => void }) {
           recording ? "border-red-700 bg-red-700 text-white" : "border-stone-300 bg-[#fffdf8] text-stone-700 hover:border-stone-500"
         } ${busy ? "opacity-50" : ""}`}
         disabled={busy}
+        aria-pressed={recording}
+        title="按住录音；键盘可按住空格或回车"
         onPointerDown={start}
         onPointerUp={stop}
         onPointerCancel={stop}
-        onPointerLeave={() => recording && stop()}
+        onPointerLeave={stop}
+        onKeyDown={onKeyDown}
+        onKeyUp={onKeyUp}
       >
         {busy ? (
           <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />

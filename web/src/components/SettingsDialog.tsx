@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { HelpCircle, Settings, UserRound, Volume2, X } from "lucide-react";
 import { api } from "@/lib/api";
 import { useSettings } from "@/hooks/useSettings";
+import { Modal } from "@yqgl/shared";
 
 type VoicesResp = { ready: boolean; voices: string[]; default: string | null; error?: string };
 
@@ -29,6 +30,23 @@ export function SettingsDialog({
   const [availabilityText, setAvailabilityText] = useState("");
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [statusBusy, setStatusBusy] = useState(false);
+  const availabilityDirtyRef = useRef(false);
+  const availabilitySeedSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    const seq = ++availabilitySeedSeqRef.current;
+    availabilityDirtyRef.current = false;
+    api.me()
+      .then((me) => {
+        if (!alive || !me || availabilityDirtyRef.current || seq !== availabilitySeedSeqRef.current) return;
+        setAvailabilityStatus((me.availability_status ?? "free") as "free" | "busy" | "custom");
+        setAvailabilityText(me.availability_text ?? "");
+      })
+      .catch(() => { /* keep current local edit values */ });
+    return () => { alive = false; };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -70,33 +88,28 @@ export function SettingsDialog({
     return () => { alive = false; };
   }, [open]);
 
-  // ESC-to-close, matching the backdrop-click affordance already present.
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
-
-  if (!open) return null;
-
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/35 px-4 backdrop-blur-sm" onClick={onClose}>
-      <div
-        className="paper-surface max-h-[90vh] w-full max-w-[460px] overflow-auto p-6 sm:p-7 scrollbar-thin-warm"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Settings className="h-5 w-5 text-stone-500" aria-hidden="true" />
-            <h2 className="text-xl font-semibold text-stone-950">设置</h2>
-          </div>
-          <button className="button-ghost min-h-9 w-9 px-0" aria-label="关闭设置" onClick={onClose}>
-            <X className="h-4 w-4" aria-hidden="true" />
-          </button>
-        </div>
-
-        <section className="mt-6 space-y-4">
+    <Modal
+      open={open}
+      onClose={onClose}
+      size="md"
+      title={(
+        <span className="inline-flex items-center gap-2">
+          <Settings className="h-5 w-5 text-ink-muted" aria-hidden="true" />
+          设置
+        </span>
+      )}
+      className="max-h-[90vh] overflow-auto scrollbar-thin-warm"
+    >
+        <button
+          type="button"
+          className="button-ghost absolute right-4 top-4 min-h-9 w-9 px-0"
+          aria-label="关闭设置"
+          onClick={onClose}
+        >
+          <X className="h-4 w-4" aria-hidden="true" />
+        </button>
+        <section className="space-y-4">
           <div className="paper-panel p-4">
             <div className="flex items-center gap-2 font-semibold text-stone-900">
               <UserRound className="h-4 w-4 text-stone-500" aria-hidden="true" />
@@ -111,7 +124,10 @@ export function SettingsDialog({
                 <button
                   key={value}
                   className={`button min-h-9 px-2 py-1 text-xs ${availabilityStatus === value ? "border-stone-950 bg-stone-950 text-[#fffdf8]" : "border-stone-300 bg-[#fffdf8] text-stone-700"}`}
-                  onClick={() => setAvailabilityStatus(value as "free" | "busy" | "custom")}
+                  onClick={() => {
+                    availabilityDirtyRef.current = true;
+                    setAvailabilityStatus(value as "free" | "busy" | "custom");
+                  }}
                 >
                   {label}
                 </button>
@@ -121,7 +137,10 @@ export function SettingsDialog({
               className="field mt-3"
               placeholder={availabilityStatus === "custom" ? "比如：开会中，但可以接急活" : "可选备注"}
               value={availabilityText}
-              onChange={(e) => setAvailabilityText(e.target.value)}
+              onChange={(e) => {
+                availabilityDirtyRef.current = true;
+                setAvailabilityText(e.target.value);
+              }}
             />
             <button
               className="button-secondary mt-3 min-h-9 px-3 py-1.5 text-xs"
@@ -132,6 +151,8 @@ export function SettingsDialog({
                 setStatusMsg(null);
                 try {
                   await api.updateMyStatus({ availability_status: availabilityStatus, availability_text: availabilityText || null });
+                  availabilitySeedSeqRef.current += 1;
+                  availabilityDirtyRef.current = false;
                   setStatusMsg("状态已更新");
                 } catch (e: any) {
                   setStatusMsg(String(e));
@@ -203,7 +224,6 @@ export function SettingsDialog({
             )}
           </div>
         </section>
-      </div>
-    </div>
+    </Modal>
   );
 }

@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 
 MAX_BYTES = 1024 * 1024 * 1024  # 1 GB
 CHUNK_SIZE = 5 * 1024 * 1024  # 5 MB
+DELIVERY_DOC_PLACEHOLDER = "（AI 正在撰写交付文档…）"
 
 
 class DeliveryInitIn(BaseModel):
@@ -57,6 +58,61 @@ def _expected_chunk_size(meta: dict, idx: int) -> int:
     if idx < meta["total_chunks"] - 1:
         return CHUNK_SIZE
     return meta["total_size"] - (CHUNK_SIZE * (meta["total_chunks"] - 1))
+
+
+def _delivery_doc_is_placeholder(value: str | None) -> bool:
+    return not value or value.strip() == DELIVERY_DOC_PLACEHOLDER
+
+
+def _current_requirement_status(db: Session, req_id: str) -> str | None:
+    return db.query(Requirement.status).filter(Requirement.id == req_id).scalar()
+
+
+def _delivery_is_latest(db: Session, delivery: Delivery) -> bool:
+    latest_id = (
+        db.query(Delivery.id)
+        .filter(Delivery.requirement_id == delivery.requirement_id)
+        .order_by(Delivery.round.desc())
+        .limit(1)
+        .scalar()
+    )
+    return latest_id == delivery.id
+
+
+async def _publish_requirement_status_if_current(
+    db: Session,
+    req_id: str,
+    status: str,
+    pending_notifications: list,
+) -> None:
+    if _current_requirement_status(db, req_id) != status:
+        return
+    from services.lifecycle import flush_status_notifications
+    await flush_status_notifications(pending_notifications)
+    if _current_requirement_status(db, req_id) != status:
+        return
+    await bus.publish(f"req:{req_id}", "requirement.updated", {"status": status})
+    await bus.publish("all", "requirement.updated", {"requirement_id": req_id, "status": status})
+
+
+async def _publish_delivery_ready_if_current(
+    db: Session,
+    delivery: Delivery,
+    pending_notifications: list,
+) -> None:
+    if _current_requirement_status(db, delivery.requirement_id) != "delivered" or not _delivery_is_latest(db, delivery):
+        return
+    from services.lifecycle import flush_status_notifications
+    await flush_status_notifications(pending_notifications)
+    if _current_requirement_status(db, delivery.requirement_id) != "delivered" or not _delivery_is_latest(db, delivery):
+        return
+    doc_ready_payload = {"delivery_id": delivery.id, "round": delivery.round, "requirement_id": delivery.requirement_id}
+    await bus.publish(f"req:{delivery.requirement_id}", "delivery.doc_ready", doc_ready_payload)
+    await bus.publish("all", "delivery.doc_ready", doc_ready_payload)
+    await bus.publish(f"req:{delivery.requirement_id}", "requirement.updated", {"status": "delivered"})
+    await bus.publish("all", "requirement.updated", {
+        "requirement_id": delivery.requirement_id, "status": "delivered",
+    })
 
 
 def _require_req(db: Session, req_id: str) -> Requirement:
@@ -91,6 +147,20 @@ def _ensure_assignee(db: Session, r: Requirement, user: User) -> None:
         sync_legacy_lead(r)
         if not r.claimed_at:
             r.claimed_at = datetime.utcnow()
+
+
+def _delivery_actor(db: Session, r: Requirement, d: Delivery) -> User | None:
+    if d.submitted_by_nickname:
+        actor = db.query(User).filter(User.nickname == d.submitted_by_nickname).first()
+        if actor:
+            return actor
+    if r.claimed_by_user_id:
+        actor = db.query(User).filter(User.id == r.claimed_by_user_id).first()
+        if actor:
+            return actor
+    if r.submitter_user_id:
+        return db.query(User).filter(User.id == r.submitter_user_id).first()
+    return None
 
 
 @router.post("/requirements/{req_id}/delivery/init")
@@ -157,6 +227,12 @@ async def chunk(
                 h.update(piece)
                 written += len(piece)
     except HTTPException:
+        try:
+            target.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+    except BaseException:
         try:
             target.unlink(missing_ok=True)
         except Exception:
@@ -241,6 +317,8 @@ async def finalize(
     # Capture the prior status so we can revert atomically if the post-CAS
     # work fails (notably `os.replace` on Windows under live AV scans).
     prior_status = r.status
+    prior_delivered_at = r.delivered_at
+    prior_delivery_doc_ready_at = r.delivery_doc_ready_at
 
     # Atomic CAS — without this, a submitter who cancelled the requirement
     # mid-upload would have the cancelled status blindly overwritten by
@@ -253,7 +331,11 @@ async def finalize(
             Requirement.id == req_id,
             Requirement.status.in_({"claimed", "doing", "revision_requested"}),
         )
-        .values(status="delivery_doc_pending", delivered_at=datetime.utcnow())
+        .values(
+            status="delivery_doc_pending",
+            delivered_at=datetime.utcnow(),
+            delivery_doc_ready_at=None,
+        )
     )
     if cas.rowcount == 0:
         tmp_path.unlink(missing_ok=True)
@@ -278,7 +360,11 @@ async def finalize(
                     Requirement.id == req_id,
                     Requirement.status == "delivery_doc_pending",
                 )
-                .values(status=prior_status, delivered_at=None)
+                .values(
+                    status=prior_status,
+                    delivered_at=prior_delivered_at,
+                    delivery_doc_ready_at=prior_delivery_doc_ready_at,
+                )
             )
             db.commit()
         except Exception:
@@ -296,7 +382,7 @@ async def finalize(
         requirement_id=req_id, round=round_num,
         package_path=str(out_path), package_size=total,
         package_sha256=digest_hex, file_count=file_count,
-        delivery_doc_md="（AI 正在撰写交付文档…）",
+        delivery_doc_md=DELIVERY_DOC_PLACEHOLDER,
         submitted_by_nickname=user.nickname,
     )
     try:
@@ -310,7 +396,7 @@ async def finalize(
         # Submitter notification — they need to know delivery just happened, even
         # though the AI doc isn't ready yet. The "delivered" notification fires
         # later from _finalize_doc when status flips to delivered.
-        from services.lifecycle import queue_status_notifications, flush_status_notifications
+        from services.lifecycle import queue_status_notifications
         pending = queue_status_notifications(db, r, "delivery_doc_pending", user)
         db.commit()
         db.refresh(d)
@@ -327,9 +413,7 @@ async def finalize(
     # disks — offload so we don't block the event loop on hot-path success.
     await asyncio.to_thread(shutil.rmtree, pdir, True)
 
-    await flush_status_notifications(pending)
-    await bus.publish(f"req:{req_id}", "requirement.updated", {"status": "delivery_doc_pending"})
-    await bus.publish("all", "requirement.updated", {"requirement_id": req_id, "status": "delivery_doc_pending"})
+    await _publish_requirement_status_if_current(db, req_id, "delivery_doc_pending", pending)
 
     # Kick off async LLM doc generation
     prior_files: list[str] = []
@@ -338,7 +422,7 @@ async def finalize(
             Delivery.requirement_id == req_id, Delivery.round == round_num - 1,
         ).first()
         if prev:
-            prior_files = list_zip_files(Path(prev.package_path))
+            prior_files = await asyncio.to_thread(list_zip_files, Path(prev.package_path))
 
     asyncio.create_task(_finalize_doc(d.id, r.title or r.code, r.summary_md or "", out_path, prior_files))
 
@@ -361,35 +445,31 @@ async def _finalize_doc(delivery_id: str, title: str, summary_md: str, zip_path:
             d.delivery_doc_md = doc
             r = db.query(Requirement).filter(Requirement.id == d.requirement_id).first()
             pending = []
-            if r and r.status == "delivery_doc_pending":
+            is_latest = _delivery_is_latest(db, d)
+            publish_ready = bool(r and r.status == "delivered" and is_latest)
+            if r and r.status == "delivery_doc_pending" and is_latest:
                 r.status = "delivered"
                 r.delivery_doc_ready_at = datetime.utcnow()
+                publish_ready = True
                 # Notify submitter — this is THE critical "等你验收" moment.
                 # Actor here is the delivery's submitter (the worker), looked
                 # up from the submitted_by_nickname or the most recent worker.
-                from services.lifecycle import queue_status_notifications, flush_status_notifications
+                from services.lifecycle import queue_status_notifications
                 # Best-effort actor — we don't carry a User context here, so
                 # synthesize one from the worker nickname stored on the row.
-                worker = User(id="ai-finalize", nickname=d.submitted_by_nickname or "AI 助理")
-                pending = queue_status_notifications(db, r, "delivered", worker)
+                worker = _delivery_actor(db, r, d)
+                if worker:
+                    sync_workspace_to_status(db, r, worker)
+                notification_actor = worker or User(id="ai-finalize", nickname=d.submitted_by_nickname or "AI 助理")
+                pending = queue_status_notifications(db, r, "delivered", notification_actor)
             db.commit()
-            if r:
-                from services.lifecycle import flush_status_notifications
-                await flush_status_notifications(pending)
-            # delivery.doc_ready is published to BOTH `req:{id}` (web's
-            # per-requirement stream) AND `all` (the only stream the Tauri
-            # client opens). Without the `all` copy the desktop DeliveryWizard
-            # waits for an event it never receives and hangs on "等 AI 写交付
-            # 文档" forever. The payload carries only ids (PII-free), so it's
-            # safe on the global topic. It fires once per delivery, so the
-            # extra web-Dashboard refresh is negligible.
-            doc_ready_payload = {"delivery_id": d.id, "round": d.round, "requirement_id": d.requirement_id}
-            await bus.publish(f"req:{d.requirement_id}", "delivery.doc_ready", doc_ready_payload)
-            await bus.publish("all", "delivery.doc_ready", doc_ready_payload)
-            await bus.publish(f"req:{d.requirement_id}", "requirement.updated", {"status": "delivered"})
-            await bus.publish("all", "requirement.updated", {
-                "requirement_id": d.requirement_id, "status": "delivered",
-            })
+            if publish_ready and r:
+                # delivery.doc_ready is published to BOTH `req:{id}` (web's
+                # per-requirement stream) AND `all` (the only stream the Tauri
+                # client opens). The helper re-reads the status/latest round
+                # around notification flushing so a late cancel/accept/revision
+                # cannot regress the UI with stale delivered events.
+                await _publish_delivery_ready_if_current(db, d, pending)
     except Exception:
         # The doc-write / status-flip / commit failed (disk-full, or a commit
         # OperationalError under writer contention). The deliverable zip + the
@@ -419,27 +499,25 @@ async def _recover_stranded_delivery(delivery_id: str, fallback_doc: str) -> Non
         d = db.query(Delivery).filter(Delivery.id == delivery_id).first()
         if not d:
             return
-        if not d.delivery_doc_md:
+        if _delivery_doc_is_placeholder(d.delivery_doc_md):
             d.delivery_doc_md = fallback_doc
         r = db.query(Requirement).filter(Requirement.id == d.requirement_id).first()
         pending = []
-        if r and r.status == "delivery_doc_pending":
+        is_latest = _delivery_is_latest(db, d)
+        publish_ready = bool(r and r.status == "delivered" and is_latest)
+        if r and r.status == "delivery_doc_pending" and is_latest:
             r.status = "delivered"
             r.delivery_doc_ready_at = datetime.utcnow()
+            publish_ready = True
             from services.lifecycle import queue_status_notifications
-            worker = User(id="ai-finalize", nickname=d.submitted_by_nickname or "AI 助理")
-            pending = queue_status_notifications(db, r, "delivered", worker)
+            worker = _delivery_actor(db, r, d)
+            if worker:
+                sync_workspace_to_status(db, r, worker)
+            notification_actor = worker or User(id="ai-finalize", nickname=d.submitted_by_nickname or "AI 助理")
+            pending = queue_status_notifications(db, r, "delivered", notification_actor)
         db.commit()
-        if r:
-            from services.lifecycle import flush_status_notifications
-            await flush_status_notifications(pending)
-            doc_ready_payload = {"delivery_id": d.id, "round": d.round, "requirement_id": d.requirement_id}
-            await bus.publish(f"req:{d.requirement_id}", "delivery.doc_ready", doc_ready_payload)
-            await bus.publish("all", "delivery.doc_ready", doc_ready_payload)
-            await bus.publish(f"req:{d.requirement_id}", "requirement.updated", {"status": "delivered"})
-            await bus.publish("all", "requirement.updated", {
-                "requirement_id": d.requirement_id, "status": "delivered",
-            })
+        if publish_ready and r:
+            await _publish_delivery_ready_if_current(db, d, pending)
     except Exception:
         # Second failure (e.g. persistent disk-full). The requirement-status
         # backstop sweep at startup (main._resume_stuck_jobs) will catch it.

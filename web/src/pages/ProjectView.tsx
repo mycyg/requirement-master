@@ -21,57 +21,91 @@ export function ProjectView() {
   // Monotonic token: switching projects fast (or refresh-after-action racing
   // the [id] effect) could land a stale project's data. Only the latest wins.
   const refreshTokenRef = useRef(0);
-  const refresh = async () => {
-    if (!id) return;
+  const currentProjectIdRef = useRef(id);
+  const actionSeqRef = useRef(0);
+  const actionBusyRef = useRef(false);
+  const isCurrentProject = (projectId: string) =>
+    currentProjectIdRef.current === projectId && window.location.pathname === `/p/${projectId}`;
+  const refresh = async (targetId = id) => {
+    if (!targetId || currentProjectIdRef.current !== targetId) return;
     const token = ++refreshTokenRef.current;
     try {
       const [nextProject, nextReqs] = await Promise.all([
-        api.getProject(id),
-        api.listRequirements({ project_id: id }),
+        api.getProject(targetId),
+        api.listRequirements({ project_id: targetId }),
       ]);
-      if (token !== refreshTokenRef.current) return;
+      if (token !== refreshTokenRef.current || currentProjectIdRef.current !== targetId) return;
       setProject(nextProject);
       setReqs(nextReqs);
       setLoadErr(null);
     } catch (e: any) {
       // Without this, a 404 (project doesn't exist / was deleted) left
       // project null forever and the user saw "加载中…" with no recovery.
-      if (token !== refreshTokenRef.current) return;
+      if (token !== refreshTokenRef.current || currentProjectIdRef.current !== targetId) return;
       setLoadErr(String(e));
     }
   };
 
-  useEffect(() => { refresh(); /* eslint-disable-next-line */ }, [id]);
+  useEffect(() => {
+    currentProjectIdRef.current = id;
+    refreshTokenRef.current++;
+    actionSeqRef.current++;
+    setProject(null);
+    setReqs([]);
+    setAction(null);
+    setActionBusy(false);
+    actionBusyRef.current = false;
+    setActionErr(null);
+    setLoadErr(null);
+    refresh(id);
+    /* eslint-disable-next-line */
+  }, [id]);
 
   if (loadErr) return (
     <main className="narrow-container">
       <div className="paper-surface mt-6 p-5 text-sm text-red-700">
         加载项目失败：{loadErr}
         <div className="mt-3 flex gap-2">
-          <button className="button-secondary" onClick={refresh}>重试</button>
+          <button className="button-secondary" onClick={() => refresh()}>重试</button>
           <button className="button-secondary" onClick={() => nav("/")}>回项目列表</button>
         </div>
       </div>
     </main>
   );
-  if (!project) return <main className="narrow-container text-stone-500">加载中…</main>;
+  if (!id || !project || project.id !== id) return <main className="narrow-container text-stone-500">加载中…</main>;
 
   const runProjectAction = async () => {
-    if (!action) return;
+    if (!action || actionBusyRef.current) return;
+    const target = action;
+    const seq = ++actionSeqRef.current;
+    const isCurrentAction = () => actionSeqRef.current === seq && isCurrentProject(target.project.id);
+    if (!isCurrentAction()) return;
+    actionBusyRef.current = true;
     setActionBusy(true);
     setActionErr(null);
     try {
-      if (action.type === "archive") await api.archiveProject(action.project.id);
-      if (action.type === "delete") await api.deleteProject(action.project.id);
-      if (action.type === "restore") await api.restoreProject(action.project.id);
+      if (target.type === "archive") await api.archiveProject(target.project.id);
+      if (target.type === "delete") await api.deleteProject(target.project.id);
+      if (target.type === "restore") await api.restoreProject(target.project.id);
+      if (!isCurrentAction()) return;
       setAction(null);
-      if (action.type === "delete") nav("/");
-      else await refresh();
+      if (target.type === "delete") nav("/");
+      else await refresh(target.project.id);
     } catch (e: any) {
-      setActionErr(String(e));
+      if (isCurrentAction()) setActionErr(String(e));
     } finally {
-      setActionBusy(false);
+      if (isCurrentAction()) {
+        actionBusyRef.current = false;
+        setActionBusy(false);
+      }
     }
+  };
+
+  const openProjectAction = (type: ProjectAction) => {
+    if (actionBusyRef.current) return;
+    if (!isCurrentProject(project.id)) return;
+    setAction({ project, type });
+    setActionErr(null);
   };
 
   return (
@@ -98,19 +132,19 @@ export function ProjectView() {
             </Link>
           )}
           {!project.archived && !project.deleted_at && (
-            <button className="button-secondary" onClick={() => setAction({ project, type: "archive" })}>
+            <button className="button-secondary" onClick={() => openProjectAction("archive")}>
               <Archive className="h-4 w-4" aria-hidden="true" />
               归档
             </button>
           )}
           {(project.archived || project.deleted_at) && (
-            <button className="button-primary" onClick={() => setAction({ project, type: "restore" })}>
+            <button className="button-primary" onClick={() => openProjectAction("restore")}>
               <RotateCcw className="h-4 w-4" aria-hidden="true" />
               恢复
             </button>
           )}
           {!project.deleted_at && (
-            <button className="button-danger" onClick={() => setAction({ project, type: "delete" })}>
+            <button className="button-danger" onClick={() => openProjectAction("delete")}>
               <Trash2 className="h-4 w-4" aria-hidden="true" />
               删除
             </button>
@@ -186,8 +220,8 @@ export function ProjectView() {
                     <span>进度</span>
                     <span>{progress}%</span>
                   </div>
-                  <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-stone-200">
-                    <div className="h-full rounded-full bg-stone-950" style={{ width: `${progress}%` }} />
+                  <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-[var(--surface-sunken)]">
+                    <div className="h-full rounded-full bg-[var(--ink)]" style={{ width: `${progress}%` }} />
                   </div>
                 </div>
               </div>

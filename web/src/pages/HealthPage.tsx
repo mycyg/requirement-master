@@ -12,7 +12,7 @@ function scoreTone(score: number) {
 }
 
 export function HealthPage() {
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectId, setProjectId] = useState(searchParams.get("project_id") || "");
   const [rows, setRows] = useState<ProjectHealth[]>([]);
@@ -28,7 +28,34 @@ export function HealthPage() {
       .catch((e) => setErr(String(e)));
   }, []);
 
-  const displayRows = projectId && current ? [current] : rows;
+  useEffect(() => {
+    setProjectId(searchParams.get("project_id") || "");
+  }, [searchParams]);
+
+  useEffect(() => {
+    if (!projectId || projects.length === 0) return;
+    if (projects.some((project) => project.id === projectId)) return;
+    setErr("项目筛选不存在，已切回全部项目。");
+    setProjectId("");
+    setSearchParams((prev) => {
+      const p = new URLSearchParams(prev);
+      p.delete("project_id");
+      return p;
+    }, { replace: true });
+  }, [projectId, projects, setSearchParams]);
+
+  const updateProject = (next: string) => {
+    setErr(null);
+    setProjectId(next);
+    setSearchParams((prev) => {
+      const p = new URLSearchParams(prev);
+      if (next) p.set("project_id", next);
+      else p.delete("project_id");
+      return p;
+    }, { replace: true });
+  };
+
+  const displayRows = projectId ? (current ? [current] : []) : rows;
   const avgScore = rows.length ? Math.round(rows.reduce((sum, row) => sum + row.score, 0) / rows.length) : 100;
   const risky = rows.filter((row) => row.risk_level === "risk").length;
   const overdue = rows.reduce((sum, row) => sum + row.overdue_count, 0);
@@ -43,7 +70,7 @@ export function HealthPage() {
         </div>
         <label className="flex min-w-[260px] items-center gap-2">
           <Filter className="h-4 w-4 text-stone-400" aria-hidden="true" />
-          <select className="select-field" value={projectId} onChange={(e) => setProjectId(e.target.value)}>
+          <select aria-label="健康度项目范围" className="select-field" value={projectId} onChange={(e) => updateProject(e.target.value)}>
             <option value="">全部项目</option>
             {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
           </select>

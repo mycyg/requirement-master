@@ -16,7 +16,11 @@ import {
 import { Button, Card, Input, Modal, Stepper, Textarea, toast, type Step } from "@yqgl/shared";
 import { invoke } from "@/lib/tauri";
 import { AssigneeSelector } from "@/components/AssigneeSelector";
-import { FileAttachRail } from "@/components/FileAttachRail";
+import {
+  FileAttachRail,
+  hasActiveManualAttachmentUpload,
+  useManualAttachmentUploadBusy,
+} from "@/components/FileAttachRail";
 import { VoiceButton } from "@/components/VoiceButton";
 
 type Priority = "low" | "normal" | "high" | "urgent";
@@ -76,10 +80,53 @@ export function NewRequirement() {
   // back and edits — so we don't re-fire assignment notifications or do
   // redundant writes on every forward step.
   const savedRef = useRef<Snapshot | null>(null);
+  const transitionBusyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const reqIdRef = useRef<string | null>(null);
+  const actionTokenRef = useRef(0);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
+  const [newProjectBusy, setNewProjectBusy] = useState(false);
+  const newProjectBusyRef = useRef(false);
   const [meAdmin, setMeAdmin] = useState(false);
+  const manualAttachmentBusy = useManualAttachmentUploadBusy(reqId);
+
+  const setNewProjectBusyState = (value: boolean) => {
+    newProjectBusyRef.current = value;
+    setNewProjectBusy(value);
+  };
+  const openNewProject = () => {
+    setNewProjectBusyState(false);
+    setNewProjectOpen(true);
+  };
+  const closeNewProject = () => {
+    if (!newProjectBusyRef.current) setNewProjectOpen(false);
+  };
+
+  const blockIfAttachmentUploading = (id: string | null): boolean => {
+    if (!hasActiveManualAttachmentUpload(id)) return false;
+    const msg = "附件还在上传中，等完成后再继续，避免投递时漏文件。";
+    setErr(msg);
+    toast({ title: "附件还在上传中", description: "上传完成后再进入下一步。", tone: "warn" });
+    return true;
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      actionTokenRef.current++;
+      transitionBusyRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    reqIdRef.current = reqId;
+    actionTokenRef.current++;
+    transitionBusyRef.current = false;
+    if (mountedRef.current) setBusy(false);
+  }, [reqId]);
 
   useEffect(() => {
     invoke<{ is_admin?: boolean } | null>("me").then((m) => setMeAdmin(!!m?.is_admin)).catch(() => {});
@@ -144,7 +191,8 @@ export function NewRequirement() {
     const cur = snapshot();
     if (!prev || prev.desc !== cur.desc || prev.priority !== cur.priority || prev.est !== cur.est || prev.conf !== cur.conf) {
       const body: Record<string, unknown> = { raw_description: cur.desc, priority: cur.priority };
-      if (cur.est) { body.estimate_hours = Number(cur.est); body.estimate_confidence = cur.conf; }
+      body.estimate_hours = cur.est ? Number(cur.est) : null;
+      body.estimate_confidence = cur.est ? cur.conf : null;
       await invoke("patch_planning", { reqId, body });
     }
     if (!prev || prev.lead !== cur.lead || prev.collab.join(",") !== cur.collab.join(",")) {
@@ -166,58 +214,101 @@ export function NewRequirement() {
     // Re-entrancy guard — `loading={busy}` on the button only disables
     // after the next render; a double-click within ~16ms slips through
     // and creates duplicate draft requirements.
-    if (busy) return;
+    if (transitionBusyRef.current || busy) return;
     const v = validateStep();
     if (v) { setErr(v); return; }
+    if (step === 4 && blockIfAttachmentUploading(reqId)) return;
     setErr(null);
+    transitionBusyRef.current = true;
 
-    // Create the draft once we cross the "due date" step — that's when we
-    // have all the required fields for a `draft` requirement on the backend.
-    if (step === 3 && !reqId) {
-      setBusy(true);
-      try {
-        const body: Record<string, unknown> = {
-          raw_description: desc.trim(),
-          priority,
-          lead_user_id: leadUserId,
-          collaborator_user_ids: collabIds,
-          start_at: startAt ? new Date(startAt).toISOString() : null,
-          due_at: new Date(dueAt).toISOString(),
-        };
-        if (estimateHours) {
-          body.estimate_hours = Number(estimateHours);
-          body.estimate_confidence = confidence;
+    try {
+      // Create the draft once we cross the "due date" step — that's when we
+      // have all the required fields for a `draft` requirement on the backend.
+      if (step === 3 && !reqId) {
+        setBusy(true);
+        try {
+          const body: Record<string, unknown> = {
+            raw_description: desc.trim(),
+            priority,
+            lead_user_id: leadUserId,
+            collaborator_user_ids: collabIds,
+            start_at: startAt ? new Date(startAt).toISOString() : null,
+            due_at: new Date(dueAt).toISOString(),
+          };
+          if (estimateHours) {
+            body.estimate_hours = Number(estimateHours);
+            body.estimate_confidence = confidence;
+          }
+          const r = await invoke<{ id: string; code?: string }>("create_requirement", { projectId, body });
+          setReqId(r.id);
+          savedRef.current = snapshot(); // record what we just persisted
+          toast({ title: `草稿已存：${r.code ?? r.id.slice(0, 8)}`, tone: "success" });
+        } catch (e: any) {
+          setErr(String(e));
+          return;
+        } finally {
+          setBusy(false);
         }
-        const r = await invoke<{ id: string; code?: string }>("create_requirement", { projectId, body });
-        setReqId(r.id);
-        savedRef.current = snapshot(); // record what we just persisted
-        toast({ title: `草稿已存：${r.code ?? r.id.slice(0, 8)}`, tone: "success" });
-      } catch (e: any) {
-        setErr(String(e));
-        setBusy(false);
-        return;
+      } else if (reqId) {
+        // Draft already exists — the user may have gone back and edited an
+        // earlier step. Flush the current form state before advancing.
+        setBusy(true);
+        try {
+          await persistEdits();
+        } catch (e: any) {
+          setErr(`保存修改失败：${e}`);
+          return;
+        } finally {
+          setBusy(false);
+        }
       }
-      setBusy(false);
-    } else if (reqId) {
-      // Draft already exists — the user may have gone back and edited an
-      // earlier step. Flush the current form state before advancing.
+      setStep((s) => Math.min(STEPS.length - 1, s + 1));
+    } finally {
+      transitionBusyRef.current = false;
+    }
+  };
+
+  const jumpToStep = async (i: number) => {
+    if (i > step || i === step || transitionBusyRef.current) return;
+    if (reqId) {
+      transitionBusyRef.current = true;
       setBusy(true);
       try {
         await persistEdits();
+        setStep(i);
       } catch (e: any) {
         setErr(`保存修改失败：${e}`);
+      } finally {
         setBusy(false);
-        return;
+        transitionBusyRef.current = false;
       }
-      setBusy(false);
+    } else {
+      setStep(i);
     }
-    setStep((s) => Math.min(STEPS.length - 1, s + 1));
   };
 
-  const goBack = () => setStep((s) => Math.max(0, s - 1));
+  const goBack = async () => {
+    if (step === 0 || transitionBusyRef.current || busy) return;
+    if (!reqId) {
+      setStep((s) => Math.max(0, s - 1));
+      return;
+    }
+    transitionBusyRef.current = true;
+    setBusy(true);
+    try {
+      await persistEdits();
+      setStep((s) => Math.max(0, s - 1));
+    } catch (e: any) {
+      setErr(`保存修改失败：${e}`);
+    } finally {
+      setBusy(false);
+      transitionBusyRef.current = false;
+    }
+  };
 
   const goClarify = () => {
     if (!reqId) { setErr("草稿还没建好。"); return; }
+    if (blockIfAttachmentUploading(reqId)) return;
     nav(`/r/${reqId}/clarify`);
   };
 
@@ -225,20 +316,34 @@ export function NewRequirement() {
   // gates this with is_admin, so non-admins get 403.
   const adminSkipAi = async () => {
     if (!reqId) { setErr("草稿还没建好。"); return; }
+    if (blockIfAttachmentUploading(reqId)) return;
+    if (transitionBusyRef.current || busy) return;
     if (!confirm("跳过 AI 澄清会让需求直接进入「投递池」 — 接单人看到的就是你刚写的原文。确定？")) return;
+    const actionReqId = reqId;
+    const token = ++actionTokenRef.current;
+    const isCurrent = () => mountedRef.current && reqIdRef.current === actionReqId && actionTokenRef.current === token;
+    transitionBusyRef.current = true;
     setBusy(true);
     try {
+      await persistEdits();
+      if (!isCurrent()) return;
+      await invoke("stop_spec_watcher", { reqId: actionReqId }).catch(() => {});
+      if (!isCurrent()) return;
       await invoke("finalize_and_submit", {
-        reqId,
+        reqId: actionReqId,
         summaryMd: desc.trim() || null,
         title: desc.trim().split(/\r?\n/)[0]?.slice(0, 40) || null,
       });
+      if (!isCurrent()) return;
       toast({ title: "已投递（跳过 AI）", tone: "warn" });
-      nav(`/r/${reqId}`);
+      nav(`/r/${actionReqId}`);
     } catch (e: any) {
-      setErr(String(e));
+      if (isCurrent()) setErr(String(e));
     } finally {
-      setBusy(false);
+      if (isCurrent()) {
+        setBusy(false);
+        transitionBusyRef.current = false;
+      }
     }
   };
 
@@ -251,7 +356,7 @@ export function NewRequirement() {
         </header>
 
         <Card variant="glass-quiet" padding="md" className="mb-6">
-          <Stepper steps={STEPS} current={step} onJump={(i) => i <= step && setStep(i)} />
+          <Stepper steps={STEPS} current={step} onJump={jumpToStep} />
         </Card>
 
         <Card variant="glass" padding="lg" className="anim-fade-up">
@@ -266,7 +371,7 @@ export function NewRequirement() {
                   variant="ghost"
                   size="sm"
                   leftIcon={<FolderPlus className="h-3.5 w-3.5" />}
-                  onClick={() => setNewProjectOpen(true)}
+                  onClick={openNewProject}
                 >
                   新建项目
                 </Button>
@@ -280,7 +385,7 @@ export function NewRequirement() {
                   <div className="text-caption text-ink-muted mt-1 mb-3">
                     项目用来给一组需求做分类和归档，新建一个吧。
                   </div>
-                  <Button variant="accent" size="sm" leftIcon={<Plus className="h-3.5 w-3.5" />} onClick={() => setNewProjectOpen(true)}>
+                  <Button variant="accent" size="sm" leftIcon={<Plus className="h-3.5 w-3.5" />} onClick={openNewProject}>
                     新建项目
                   </Button>
                 </div>
@@ -315,7 +420,7 @@ export function NewRequirement() {
                   {/* + 新建 tile in the same grid so it lives where the eye is */}
                   <button
                     type="button"
-                    onClick={() => setNewProjectOpen(true)}
+                    onClick={openNewProject}
                     className="flex items-center gap-3 h-14 px-4 rounded-md text-left transition glass-sunken border border-dashed border-line-strong text-ink-muted hover:bg-accent-soft/40 hover:text-ink hover:border-accent/40"
                   >
                     <div className="grid h-8 w-8 shrink-0 place-items-center rounded-sm bg-accent-soft text-accent">
@@ -446,8 +551,8 @@ export function NewRequirement() {
                 <Paperclip className="inline h-4 w-4 mr-1 text-ink-faint" />
                 相关资料（可选）。接单人接走后能直接看到附件，无需另外发。
               </p>
-              {reqId ? (
-                <FileAttachRail reqId={reqId} />
+             {reqId ? (
+                <FileAttachRail reqId={reqId} reqStatus="draft" />
               ) : (
                 <div className="glass-sunken p-4 text-body-sm text-ink-muted">
                   草稿还没建好。回到上一步填截止时间再过来。
@@ -473,7 +578,12 @@ export function NewRequirement() {
                 <Button variant="secondary" onClick={() => reqId && nav(`/r/${reqId}`)} disabled={!reqId}>
                   先去看看草稿
                 </Button>
-                <Button variant="accent" onClick={goClarify} disabled={!reqId} leftIcon={<Bot className="h-4 w-4" />}>
+                <Button
+                  variant="accent"
+                  onClick={goClarify}
+                  disabled={!reqId || manualAttachmentBusy}
+                  leftIcon={<Bot className="h-4 w-4" />}
+                >
                   跟 AI 聊聊
                 </Button>
               </div>
@@ -482,7 +592,7 @@ export function NewRequirement() {
                   <button
                     type="button"
                     onClick={adminSkipAi}
-                    disabled={busy || !reqId}
+                    disabled={busy || !reqId || manualAttachmentBusy}
                     className="text-caption text-ink-faint hover:text-warn underline-offset-4 hover:underline disabled:opacity-50"
                   >
                     跳过 AI 直接投递（不推荐 · 仅管理员）
@@ -511,10 +621,11 @@ export function NewRequirement() {
               <Button
                 variant="accent"
                 onClick={goNext}
-                loading={busy}
-                rightIcon={!busy ? <ArrowRight className="h-4 w-4" /> : undefined}
+                loading={busy || (step === 4 && manualAttachmentBusy)}
+                disabled={busy || (step === 4 && manualAttachmentBusy)}
+                rightIcon={!busy && !(step === 4 && manualAttachmentBusy) ? <ArrowRight className="h-4 w-4" /> : undefined}
               >
-                {step === 3 && !reqId ? "保存并继续" : "下一步"}
+                {step === 4 && manualAttachmentBusy ? "附件上传中" : step === 3 && !reqId ? "保存并继续" : "下一步"}
               </Button>
             </div>
           )}
@@ -523,6 +634,7 @@ export function NewRequirement() {
             <div className="mt-6 flex items-center">
               <Button
                 variant="ghost"
+                disabled={busy}
                 onClick={goBack}
                 leftIcon={<ArrowLeft className="h-4 w-4" />}
               >
@@ -533,13 +645,14 @@ export function NewRequirement() {
         </Card>
       </div>
 
-      <Modal open={newProjectOpen} onClose={() => setNewProjectOpen(false)} title="新建项目" size="sm">
+      <Modal open={newProjectOpen} onClose={closeNewProject} dismissOnBackdrop={!newProjectBusy} title="新建项目" size="sm">
         <NewProjectForm
-          onCancel={() => setNewProjectOpen(false)}
+          onCancel={closeNewProject}
           onCreated={(p) => {
             setNewProjectOpen(false);
             refreshProjects(p.id);
           }}
+          onBusyChange={setNewProjectBusyState}
         />
       </Modal>
     </div>
@@ -549,9 +662,11 @@ export function NewRequirement() {
 function NewProjectForm({
   onCancel,
   onCreated,
+  onBusyChange,
 }: {
   onCancel: () => void;
   onCreated: (project: Project) => void;
+  onBusyChange: (busy: boolean) => void;
 }) {
   const [name, setName] = useState("");
   const [slug, setSlug] = useState("");
@@ -561,6 +676,22 @@ function NewProjectForm({
   // Auto-derive slug from the name as user types (lowercase ASCII + dash).
   // User can still edit the slug field manually.
   const [slugTouched, setSlugTouched] = useState(false);
+  const submitBusyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const onBusyChangeRef = useRef(onBusyChange);
+
+  useEffect(() => {
+    onBusyChangeRef.current = onBusyChange;
+  }, [onBusyChange]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (submitBusyRef.current) onBusyChangeRef.current(false);
+    };
+  }, []);
+
   const onNameChange = (v: string) => {
     setName(v);
     if (!slugTouched) {
@@ -570,17 +701,27 @@ function NewProjectForm({
   };
 
   const submit = async () => {
+    if (submitBusyRef.current || busy) return;
     setErr(null);
     if (!name.trim()) { setErr("项目名不能空"); return; }
     if (!/^[a-z0-9-]+$/.test(slug)) { setErr("slug 只能用小写字母 / 数字 / 横线"); return; }
+    submitBusyRef.current = true;
     setBusy(true);
+    onBusyChangeRef.current(true);
     try {
       const p = await invoke<Project>("create_project", { name: name.trim(), slug });
+      if (!mountedRef.current) return;
       toast({ title: `项目「${p.name}」已创建`, tone: "success" });
       onCreated(p);
     } catch (e: any) {
-      setErr(String(e));
-    } finally { setBusy(false); }
+      if (mountedRef.current) setErr(String(e));
+    } finally {
+      submitBusyRef.current = false;
+      if (mountedRef.current) {
+        onBusyChangeRef.current(false);
+        setBusy(false);
+      }
+    }
   };
 
   return (
@@ -592,6 +733,7 @@ function NewProjectForm({
           value={name}
           onChange={(e) => onNameChange(e.target.value)}
           placeholder="比如：客户端重构"
+          disabled={busy}
         />
       </label>
       <label className="block">
@@ -600,6 +742,7 @@ function NewProjectForm({
           value={slug}
           onChange={(e) => { setSlug(e.target.value.toLowerCase()); setSlugTouched(true); }}
           placeholder="client"
+          disabled={busy}
         />
         <div className="text-caption text-ink-faint mt-1">
           需求会编号为 <span className="font-mono">{(slug || "SLUG").toUpperCase()}-001</span>，定了别再改
@@ -611,8 +754,8 @@ function NewProjectForm({
         </div>
       )}
       <div className="flex justify-end gap-2 pt-1">
-        <Button variant="ghost" onClick={onCancel}>取消</Button>
-        <Button variant="accent" loading={busy} onClick={submit} leftIcon={<FolderPlus className="h-4 w-4" />}>
+        <Button variant="ghost" disabled={busy} onClick={onCancel}>取消</Button>
+        <Button variant="accent" loading={busy} disabled={busy} onClick={submit} leftIcon={<FolderPlus className="h-4 w-4" />}>
           创建
         </Button>
       </div>

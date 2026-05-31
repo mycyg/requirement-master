@@ -206,7 +206,7 @@ test("核心工作中台浏览器流：在线接单人、DDL、日程、网盘�
     });
     await expect(page.getByRole("heading", { name: "E2E 会议纪要" })).toBeVisible();
     await expect(page.getByText(/已生成|处理中/).first()).toBeVisible();
-    await expect(page.getByText(/需求评估/)).toBeVisible({ timeout: 20000 });
+    await expect(page.getByRole("heading", { name: "需求评估", exact: true })).toBeVisible({ timeout: 20000 });
     await expect(page.getByRole("heading", { name: /需求补充/ })).toBeVisible();
     await saveScreenshot(page, "05_meetings.png");
     await page.getByRole("button", { name: /进入评估/ }).first().click();

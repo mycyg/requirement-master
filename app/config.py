@@ -23,6 +23,9 @@ class Settings(BaseSettings):
 
     internal_base_url: str = "http://127.0.0.1:8080"
 
+    voice_max_bytes: int = 25 * 1024 * 1024
+    meeting_max_bytes: int = 250 * 1024 * 1024
+
     macos_client_download_url: str = (
         "https://github.com/mycyg/requirement-master/releases/download/"
         "client-macos-v0.3.3/"

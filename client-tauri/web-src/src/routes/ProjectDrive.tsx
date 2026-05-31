@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
   ArrowLeft,
+  CloudDownload,
   CloudUpload,
   Download,
   File as FileIcon,
@@ -34,9 +35,17 @@ type DriveList = {
 
 type UploadProgress = {
   req_id: string;
+  op_id?: string | null;
   phase: string;
   sent: number;
   total: number;
+};
+
+type DriveSyncProgress = {
+  project_id: string;
+  op_id?: string | null;
+  phase: string;
+  percent: number;
 };
 
 type ProjectDelivery = {
@@ -51,6 +60,61 @@ type ProjectDelivery = {
   submitted_by_nickname: string;
   created_at: string;
 };
+
+const activeDeliveryDownloads = new Map<string, string>();
+const activeDeliveryDownloadListeners = new Set<() => void>();
+const activeDriveUploads = new Map<string, string>();
+const activeDriveUploadListeners = new Set<() => void>();
+const activeDriveSyncs = new Map<string, string>();
+const activeDriveSyncListeners = new Set<() => void>();
+
+function setActiveDeliveryDownload(requirementId: string, deliveryId: string | null) {
+  if (deliveryId) activeDeliveryDownloads.set(requirementId, deliveryId);
+  else activeDeliveryDownloads.delete(requirementId);
+  activeDeliveryDownloadListeners.forEach((listener) => listener());
+}
+
+function subscribeActiveDeliveryDownloads(listener: () => void) {
+  activeDeliveryDownloadListeners.add(listener);
+  return () => activeDeliveryDownloadListeners.delete(listener);
+}
+
+function setActiveDriveUpload(projectId: string, opId: string | null) {
+  if (opId) activeDriveUploads.set(projectId, opId);
+  else activeDriveUploads.delete(projectId);
+  activeDriveUploadListeners.forEach((listener) => listener());
+}
+
+function subscribeActiveDriveUploads(listener: () => void) {
+  activeDriveUploadListeners.add(listener);
+  return () => activeDriveUploadListeners.delete(listener);
+}
+
+function setActiveDriveSync(projectId: string, opId: string | null) {
+  if (opId) activeDriveSyncs.set(projectId, opId);
+  else activeDriveSyncs.delete(projectId);
+  activeDriveSyncListeners.forEach((listener) => listener());
+}
+
+function subscribeActiveDriveSyncs(listener: () => void) {
+  activeDriveSyncListeners.add(listener);
+  return () => activeDriveSyncListeners.delete(listener);
+}
+
+function hasActiveProjectDriveAction(projectId: string | null | undefined): boolean {
+  return !!projectId && (activeDriveUploads.has(projectId) || activeDriveSyncs.has(projectId));
+}
+
+async function openDriveFiles(): Promise<string[]> {
+  const mockOpen = (window as any).__YQGL_MOCK_OPEN_FILES__;
+  if (typeof mockOpen === "function") {
+    const picked = await mockOpen();
+    return Array.isArray(picked) ? picked : picked ? [picked] : [];
+  }
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const picked = await open({ multiple: true, directory: false });
+  return Array.isArray(picked) ? picked : picked ? [picked] : [];
+}
 
 /**
  * 派活 Space 的「项目网盘」路由。两种入口形态：
@@ -68,13 +132,147 @@ export function ProjectDrive() {
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<UploadProgress | null>(null);
+  const [syncProgress, setSyncProgress] = useState<DriveSyncProgress | null>(null);
+  const [syncBusy, setSyncBusy] = useState(false);
   const [deliveries, setDeliveries] = useState<ProjectDelivery[] | null>(null);
   const [dlBusy, setDlBusy] = useState<string | null>(null);
+  const uploadBusyRef = useRef(false);
+  const uploadTokenRef = useRef(0);
+  const uploadProgressSeqRef = useRef(0);
+  const activeUploadRef = useRef<{ projectId: string; opId: string } | null>(null);
+  const syncBusyRef = useRef(false);
+  const syncTokenRef = useRef(0);
+  const syncProgressSeqRef = useRef(0);
+  const activeSyncRef = useRef<{ projectId: string; opId: string } | null>(null);
+  const projectIdRef = useRef<string | undefined>(projectId);
+  const dlBusyRef = useRef<string | null>(null);
+  const aliveRef = useRef(true);
+  const stillOnProject = (activeProjectId: string | undefined) =>
+    aliveRef.current && projectIdRef.current === activeProjectId;
+
+  const applyActiveDriveSync = () => {
+    if (!aliveRef.current) return;
+    const currentProjectId = projectIdRef.current;
+    const activeOpId = currentProjectId ? activeDriveSyncs.get(currentProjectId) : null;
+    setSyncBusy(!!activeOpId);
+    syncBusyRef.current = !!activeOpId;
+    if (currentProjectId && activeOpId) {
+      activeSyncRef.current = { projectId: currentProjectId, opId: activeOpId };
+    } else {
+      activeSyncRef.current = null;
+      setSyncProgress(null);
+    }
+  };
+
+  const applyActiveDriveUpload = () => {
+    if (!aliveRef.current) return;
+    const currentProjectId = projectIdRef.current;
+    const activeOpId = currentProjectId ? activeDriveUploads.get(currentProjectId) : null;
+    uploadBusyRef.current = !!activeOpId;
+    setBusy(!!activeOpId);
+    if (currentProjectId && activeOpId) {
+      activeUploadRef.current = { projectId: currentProjectId, opId: activeOpId };
+    } else {
+      activeUploadRef.current = null;
+      setProgress(null);
+    }
+  };
+
+  const applyActiveDeliveryDownload = () => {
+    if (!aliveRef.current) return;
+    const active = deliveries?.find((d) => activeDeliveryDownloads.get(d.requirement_id) === d.delivery_id) ?? null;
+    dlBusyRef.current = active?.delivery_id ?? null;
+    setDlBusy(active?.delivery_id ?? null);
+  };
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      uploadTokenRef.current++;
+      syncTokenRef.current++;
+      uploadProgressSeqRef.current++;
+      syncProgressSeqRef.current++;
+      activeUploadRef.current = null;
+      activeSyncRef.current = null;
+      uploadBusyRef.current = false;
+      syncBusyRef.current = false;
+      dlBusyRef.current = null;
+    };
+  }, []);
+  useEffect(() => { projectIdRef.current = projectId; }, [projectId]);
+  useEffect(() => {
+    uploadTokenRef.current++;
+    syncTokenRef.current++;
+    uploadProgressSeqRef.current++;
+    syncProgressSeqRef.current++;
+    const activeUploadOpId = projectId ? activeDriveUploads.get(projectId) : null;
+    setProgress(null);
+    setBusy(!!activeUploadOpId);
+    uploadBusyRef.current = !!activeUploadOpId;
+    activeUploadRef.current = projectId && activeUploadOpId ? { projectId, opId: activeUploadOpId } : null;
+    const activeOpId = projectId ? activeDriveSyncs.get(projectId) : null;
+    setSyncProgress(null);
+    setSyncBusy(!!activeOpId);
+    syncBusyRef.current = !!activeOpId;
+    activeSyncRef.current = projectId && activeOpId ? { projectId, opId: activeOpId } : null;
+    dlBusyRef.current = null;
+    setDlBusy(null);
+  }, [projectId]);
+
+  useEffect(() => {
+    applyActiveDriveUpload();
+    return subscribeActiveDriveUploads(applyActiveDriveUpload);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId]);
+
+  useEffect(() => {
+    applyActiveDeliveryDownload();
+    return subscribeActiveDeliveryDownloads(applyActiveDeliveryDownload);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deliveries, projectId]);
+
+  useEffect(() => {
+    applyActiveDriveSync();
+    return subscribeActiveDriveSyncs(applyActiveDriveSync);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId]);
 
   useEffect(() => {
     invoke<Project[]>("list_my_projects")
       .then(setProjects)
       .catch((e) => setErr(`项目列表加载失败：${e}`));
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    let off: (() => void) | undefined;
+    listen<DriveSyncProgress>("drive-sync-progress", (p) => {
+      if (!alive || p.project_id !== projectIdRef.current) return;
+      const active = activeSyncRef.current;
+      if (!active || active.projectId !== p.project_id || active.opId !== p.op_id) return;
+      const seq = ++syncProgressSeqRef.current;
+      setSyncProgress(p);
+      if (p.phase === "done") {
+        if (activeDriveSyncs.get(p.project_id) === p.op_id) {
+          setActiveDriveSync(p.project_id, null);
+        }
+        if (activeSyncRef.current?.projectId === p.project_id && activeSyncRef.current.opId === p.op_id) {
+          syncBusyRef.current = false;
+          setSyncBusy(false);
+          activeSyncRef.current = null;
+        }
+        setTimeout(() => {
+          if (alive && syncProgressSeqRef.current === seq && p.project_id === projectIdRef.current) {
+            setSyncProgress(null);
+          }
+        }, 900);
+      }
+    }).then((d) => {
+      if (!alive) { d(); return; }
+      off = d;
+    });
+    return () => { alive = false; if (off) off(); };
   }, []);
 
   useEffect(() => {
@@ -100,13 +298,38 @@ export function ProjectDrive() {
   }, [projectId]);
 
   const downloadDelivery = async (d: ProjectDelivery) => {
-    setDlBusy(d.delivery_id);
+    if (dlBusyRef.current || activeDeliveryDownloads.has(d.requirement_id)) return;
+    const activeProjectId = projectIdRef.current;
+    const activeRequirementId = d.requirement_id;
+    const activeDeliveryId = d.delivery_id;
+    setActiveDeliveryDownload(d.requirement_id, d.delivery_id);
+    dlBusyRef.current = activeDeliveryId;
+    setDlBusy(activeDeliveryId);
+    const stillCurrent = () =>
+      aliveRef.current &&
+      projectIdRef.current === activeProjectId &&
+      activeDeliveryDownloads.get(activeRequirementId) === activeDeliveryId;
     try {
-      const res = await invoke<{ saved_path?: string }>("download_delivery", { reqId: d.requirement_id });
-      toast({ title: "已下载到本地", description: res?.saved_path || "", tone: "success" });
+      const res = await invoke<{ saved_path?: string }>("download_delivery", {
+        reqId: activeRequirementId,
+        deliveryId: activeDeliveryId,
+      });
+      if (stillCurrent()) {
+        toast({ title: "已下载到本地", description: res?.saved_path || "", tone: "success" });
+      }
     } catch (e: any) {
-      toast({ title: "下载失败", description: String(e), tone: "error" });
-    } finally { setDlBusy(null); }
+      if (stillCurrent()) {
+        toast({ title: "下载失败", description: String(e), tone: "error" });
+      }
+    } finally {
+      if (activeDeliveryDownloads.get(activeRequirementId) === activeDeliveryId) {
+        setActiveDeliveryDownload(activeRequirementId, null);
+      }
+      if (dlBusyRef.current === activeDeliveryId && projectIdRef.current === activeProjectId) {
+        dlBusyRef.current = null;
+        if (aliveRef.current) setDlBusy(null);
+      }
+    }
   };
 
   // upload progress
@@ -118,9 +341,18 @@ export function ProjectDrive() {
     let alive = true;
     let off: (() => void) | undefined;
     listen<UploadProgress>("drive-upload-progress", (p) => {
-      if (!alive) return;
+      if (!alive || p.req_id !== projectIdRef.current) return;
+      const active = activeUploadRef.current;
+      if (!active || active.projectId !== p.req_id || active.opId !== p.op_id) return;
+      const seq = ++uploadProgressSeqRef.current;
       setProgress(p);
-      if (p.phase === "done") setTimeout(() => { if (alive) setProgress(null); }, 600);
+      if (p.phase === "done") {
+        setTimeout(() => {
+          if (alive && uploadProgressSeqRef.current === seq && p.req_id === projectIdRef.current && activeUploadRef.current?.opId === p.op_id) {
+            setProgress(null);
+          }
+        }, 600);
+      }
     }).then((d) => {
       if (!alive) { d(); return; }
       off = d;
@@ -129,28 +361,138 @@ export function ProjectDrive() {
   }, []);
 
   const currentProject = projects?.find((p) => p.id === projectId) || null;
+  const uploadDisabled = busy || syncBusy || (!!projectId && activeDriveSyncs.has(projectId));
+  const syncDisabled = syncBusy || busy || (!!projectId && activeDriveUploads.has(projectId));
+
+  const reloadDrive = async (activeProjectId: string) => {
+    setErr(null);
+    try {
+      const d = await invoke<DriveList>("list_drive_root", { projectId: activeProjectId });
+      if (stillOnProject(activeProjectId)) setItems(d.items ?? []);
+    } catch (e: any) {
+      if (stillOnProject(activeProjectId)) setErr(String(e));
+    }
+  };
 
   const pickAndUpload = async () => {
-    if (!projectId) return;
+    const activeProjectId = projectId;
+    if (
+      !activeProjectId ||
+      uploadBusyRef.current ||
+      syncBusyRef.current ||
+      hasActiveProjectDriveAction(activeProjectId)
+    ) return;
+    const opId = newOperationId("drive-upload");
+    const token = ++uploadTokenRef.current;
+    let uploadedCount = 0;
+    uploadBusyRef.current = true;
+    setActiveDriveUpload(activeProjectId, opId);
+    activeUploadRef.current = { projectId: activeProjectId, opId };
     setErr(null);
     setBusy(true);
-    try {
-      const { open } = await import("@tauri-apps/plugin-dialog");
-      const picked = await open({ multiple: true, directory: false });
-      const paths = Array.isArray(picked) ? picked : picked ? [picked] : [];
-      if (paths.length === 0) { setBusy(false); return; }
-      for (const p of paths) {
-        await invoke("upload_drive_item", { projectId, filePath: p });
+    const refreshAfterUpload = async () => {
+      try {
+        const fresh = await invoke<DriveList>("list_drive_root", { projectId: activeProjectId });
+        if (stillOnProject(activeProjectId)) setItems(fresh.items ?? []);
+      } catch (refreshErr: any) {
+        if (stillOnProject(activeProjectId)) setErr(String(refreshErr));
+        throw refreshErr;
       }
-      toast({ title: `已上传 ${paths.length} 个文件`, tone: "success" });
-      const fresh = await invoke<DriveList>("list_drive_root", { projectId });
-      setItems(fresh.items ?? []);
+    };
+    try {
+      const paths = await openDriveFiles();
+      if (paths.length === 0) { return; }
+      for (const p of paths) {
+        await invoke("upload_drive_item", { projectId: activeProjectId, filePath: p, opId });
+        uploadedCount += 1;
+      }
+      try {
+        await refreshAfterUpload();
+      } catch (refreshErr: any) {
+        if (stillOnProject(activeProjectId)) {
+          toast({
+            title: "上传完成，列表刷新失败",
+            description: String(refreshErr),
+            tone: "warn",
+          });
+        }
+        return;
+      }
+      if (stillOnProject(activeProjectId)) {
+        toast({ title: `已上传 ${paths.length} 个文件`, tone: "success" });
+      }
     } catch (e: any) {
-      setErr(String(e));
-      toast({ title: "上传失败", description: String(e), tone: "error" });
+      if (uploadedCount > 0) {
+        try {
+          await refreshAfterUpload();
+        } catch {
+          // Keep the original upload error as the toast/detail; refreshAfterUpload
+          // already surfaced list refresh failure in the inline error area.
+        }
+      }
+      if (stillOnProject(activeProjectId)) setErr(String(e));
+      if (stillOnProject(activeProjectId)) {
+        toast({
+          title: uploadedCount > 0 ? `已上传 ${uploadedCount} 个，后续失败` : "上传失败",
+          description: String(e),
+          tone: "error",
+        });
+      }
     } finally {
-      setBusy(false);
-      setProgress(null);
+      if (activeDriveUploads.get(activeProjectId) === opId) {
+        setActiveDriveUpload(activeProjectId, null);
+      }
+      if (uploadTokenRef.current === token) {
+        uploadBusyRef.current = false;
+        if (stillOnProject(activeProjectId)) {
+          setBusy(false);
+          setProgress(null);
+        }
+      }
+    }
+  };
+
+  const syncToLocal = async () => {
+    if (
+      !projectId ||
+      syncBusyRef.current ||
+      uploadBusyRef.current ||
+      hasActiveProjectDriveAction(projectId)
+    ) return;
+    const activeProjectId = projectId;
+    const opId = newOperationId("drive-sync");
+    const token = ++syncTokenRef.current;
+    syncBusyRef.current = true;
+    setActiveDriveSync(activeProjectId, opId);
+    activeSyncRef.current = { projectId: activeProjectId, opId };
+    setSyncBusy(true);
+    setErr(null);
+    try {
+      await invoke("trigger_drive_sync", { projectId: activeProjectId, opId });
+      if (stillOnProject(activeProjectId) && syncTokenRef.current === token) {
+        setSyncProgress(null);
+        toast({ title: "网盘同步完成", description: "已下载到本地项目网盘目录。", tone: "success" });
+      }
+    } catch (e: any) {
+      if (stillOnProject(activeProjectId) && syncTokenRef.current === token) {
+        activeSyncRef.current = null;
+        setSyncProgress(null);
+        toast({ title: "同步失败", description: String(e), tone: "error" });
+      }
+    } finally {
+      if (activeDriveSyncs.get(activeProjectId) === opId) {
+        setActiveDriveSync(activeProjectId, null);
+      }
+      const currentOp =
+        activeSyncRef.current?.projectId === activeProjectId && activeSyncRef.current.opId === opId;
+      if (stillOnProject(activeProjectId) && (syncTokenRef.current === token || currentOp)) {
+        setSyncBusy(false);
+        syncBusyRef.current = false;
+        setSyncProgress(null);
+        if (activeSyncRef.current?.projectId === activeProjectId && activeSyncRef.current.opId === opId) {
+          activeSyncRef.current = null;
+        }
+      }
     }
   };
 
@@ -208,16 +550,16 @@ export function ProjectDrive() {
         <ArrowLeft className="h-4 w-4" /> 返回项目列表
       </button>
 
-      <header className="flex items-end justify-between mb-5 gap-4">
-        <div>
-          <h1 className="text-h2 text-ink">
+      <header className="mb-5 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+        <div className="min-w-0">
+          <h1 className="truncate text-h2 text-ink">
             {currentProject?.name ?? "项目网盘"}
           </h1>
           <p className="text-body-sm text-ink-muted mt-1">
             团队共享文件，所有成员可见。
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2 sm:justify-end">
           <Button
             variant="secondary"
             size="sm"
@@ -231,19 +573,27 @@ export function ProjectDrive() {
             size="sm"
             leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
             onClick={() => {
-              setErr(null);
-              invoke<DriveList>("list_drive_root", { projectId })
-                .then((d) => setItems(d.items ?? []))
-                .catch((e) => setErr(String(e)));
+              void reloadDrive(projectId);
             }}
           >
             刷新
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            leftIcon={<CloudDownload className="h-3.5 w-3.5" />}
+            loading={syncBusy}
+            disabled={syncDisabled}
+            onClick={syncToLocal}
+          >
+            同步到本地
           </Button>
           <Button
             variant="accent"
             size="sm"
             leftIcon={<Plus className="h-3.5 w-3.5" />}
             loading={busy}
+            disabled={uploadDisabled}
             onClick={pickAndUpload}
           >
             上传文件
@@ -264,6 +614,19 @@ export function ProjectDrive() {
         </Card>
       )}
 
+      {syncProgress && (
+        <Card variant="glass-quiet" padding="md" className="mb-4">
+          <div className="flex items-center justify-between text-caption text-ink-muted mb-1">
+            <span className="flex items-center gap-1.5">
+              <Loader2 className="h-3 w-3 animate-spin" />
+              同步中
+            </span>
+            <span>{syncProgress.percent}%</span>
+          </div>
+          <Progress value={syncProgress.percent} size="sm" tone="accent" />
+        </Card>
+      )}
+
       {err && <div className="glass p-4 text-error mb-4">{err}</div>}
 
       {items === null ? (
@@ -276,7 +639,14 @@ export function ProjectDrive() {
           title="网盘是空的"
           description="点右上「上传文件」上传你的第一份共享文档。"
           action={
-            <Button variant="accent" size="sm" leftIcon={<CloudUpload className="h-3.5 w-3.5" />} onClick={pickAndUpload}>
+            <Button
+              variant="accent"
+              size="sm"
+              leftIcon={<CloudUpload className="h-3.5 w-3.5" />}
+              loading={busy}
+              disabled={uploadDisabled}
+              onClick={pickAndUpload}
+            >
               上传文件
             </Button>
           }
@@ -324,6 +694,7 @@ export function ProjectDrive() {
                   size="sm"
                   leftIcon={<Download className="h-3.5 w-3.5" />}
                   loading={dlBusy === d.delivery_id}
+                  disabled={!!dlBusy && dlBusy !== d.delivery_id}
                   onClick={() => downloadDelivery(d)}
                 >
                   下载
@@ -335,4 +706,11 @@ export function ProjectDrive() {
       )}
     </div>
   );
+}
+
+function newOperationId(prefix: string): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }

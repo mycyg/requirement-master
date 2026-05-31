@@ -102,17 +102,17 @@ export function ClientDownloadBanner() {
         WebkitBackdropFilter: "blur(16px) saturate(150%)",
       }}
     >
-      <div className="mx-auto flex w-full max-w-[1760px] flex-wrap items-center gap-3 px-4 py-2 sm:px-6 lg:px-8">
+      <div className="mx-auto flex w-full max-w-[1760px] items-center gap-2 px-3 py-2 sm:gap-3 sm:px-6 lg:px-8">
         <span className="grid h-7 w-7 shrink-0 place-items-center rounded-pill bg-gradient-to-br from-[#6B5BFF] to-[#FF6E8E] text-white shadow-e1">
           <Sparkles className="h-3.5 w-3.5" />
         </span>
-        <div className="min-w-0 flex-1 text-sm text-ink">
+        <div className="min-w-0 flex-1 text-xs leading-snug text-ink sm:text-sm">
           <span className="font-medium">网页是临时入口</span>
-          <span className="text-ink-muted">
+          <span className="hidden text-ink-muted sm:inline">
             {" "}— 下载桌面客户端体验更完整（实时通知、文件夹自动同步、托盘常驻、AI 澄清更流畅）。
           </span>
         </div>
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
           {platforms.map((platform, index) => {
             const isPrimary = platform.id === "windows" || index === 0;
             const Icon = platform.id === "macos" ? Laptop : MonitorDown;
@@ -126,15 +126,15 @@ export function ClientDownloadBanner() {
                 rel={platform.external ? "noreferrer" : undefined}
                 title={platform.note || `下载 ${platform.label} 客户端`}
                 className={[
-                  "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-sm px-3 text-sm font-medium shadow-e1 transition",
+                  "inline-flex h-8 max-w-[58vw] shrink-0 items-center gap-1.5 rounded-sm px-2.5 text-xs font-medium shadow-e1 transition sm:max-w-none sm:px-3 sm:text-sm",
                   isPrimary
                     ? "bg-accent text-white hover:bg-accent-hover"
                     : "border border-accent/25 bg-white/70 text-accent hover:border-accent/40 hover:bg-accent-soft",
                 ].join(" ")}
               >
                 <Icon className="h-3.5 w-3.5" />
-                {platform.label} 客户端
-                {size && <span className="ml-1 text-[11px] opacity-80">{size}</span>}
+                <span className="truncate">{platform.label} 客户端</span>
+                {size && <span className="ml-1 hidden text-[11px] opacity-80 sm:inline">{size}</span>}
               </a>
             );
           })}

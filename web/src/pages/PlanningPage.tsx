@@ -13,7 +13,7 @@ function tone(load: number) {
 }
 
 export function PlanningPage() {
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectId, setProjectId] = useState(searchParams.get("project_id") || "");
   const [rows, setRows] = useState<UserWorkload[]>([]);
@@ -45,6 +45,19 @@ export function PlanningPage() {
   };
 
   useEffect(() => { load(); /* eslint-disable-next-line */ }, [projectId]);
+  useEffect(() => {
+    setProjectId(searchParams.get("project_id") || "");
+  }, [searchParams]);
+
+  const updateProject = (next: string) => {
+    setProjectId(next);
+    setSearchParams((prev) => {
+      const p = new URLSearchParams(prev);
+      if (next) p.set("project_id", next);
+      else p.delete("project_id");
+      return p;
+    }, { replace: true });
+  };
 
   const totalHours = rows.reduce((sum, row) => sum + row.estimate_hours, 0);
   const overloaded = rows.filter((row) => row.load_percent >= 100).length;
@@ -60,7 +73,7 @@ export function PlanningPage() {
         </div>
         <label className="flex min-w-[260px] items-center gap-2">
           <Filter className="h-4 w-4 text-stone-400" aria-hidden="true" />
-          <select className="select-field" value={projectId} onChange={(e) => setProjectId(e.target.value)}>
+          <select aria-label="排期项目范围" className="select-field" value={projectId} onChange={(e) => updateProject(e.target.value)}>
             <option value="">全部项目</option>
             {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
           </select>

@@ -266,8 +266,8 @@ function Card({ r }: { r: Requirement }) {
           <span>进度</span>
           <span>{progress}%</span>
         </div>
-        <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-stone-200">
-          <div className="h-full rounded-full bg-stone-950" style={{ width: `${progress}%` }} />
+        <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-[var(--surface-sunken)]">
+          <div className="h-full rounded-full bg-[var(--ink)]" style={{ width: `${progress}%` }} />
         </div>
       </div>
     </Link>

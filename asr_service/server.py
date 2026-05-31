@@ -10,6 +10,7 @@ import os
 import subprocess
 import tempfile
 import time
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -27,8 +28,10 @@ MODEL_PATH = os.environ.get(
 )
 DEVICE = os.environ.get("QWEN_ASR_DEVICE", "cuda:0")
 DTYPE = os.environ.get("QWEN_ASR_DTYPE", "bfloat16")
+MAX_BYTES = int(os.environ.get("QWEN_ASR_MAX_BYTES", str(250 * 1024 * 1024)))
 
 _state: dict = {"model": None, "ready": False, "error": None}
+_transcribe_lock = asyncio.Lock()
 
 
 def _load_model():
@@ -97,12 +100,23 @@ async def transcribe(audio: UploadFile = File(...)) -> dict:
     with tempfile.TemporaryDirectory(prefix="yqgl-asr-") as td:
         src = Path(td) / f"input{suffix}"
         with open(src, "wb") as f:
-            f.write(await audio.read())
+            total = 0
+            while True:
+                chunk = await audio.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_BYTES:
+                    raise HTTPException(status_code=413, detail=f"audio too large (max {MAX_BYTES} bytes)")
+                f.write(chunk)
+        if src.stat().st_size == 0:
+            raise HTTPException(status_code=400, detail="empty audio")
 
-        wav = src if suffix.lower() == ".wav" else _to_wav_16k_mono(src)
+        wav = src if suffix.lower() == ".wav" else await asyncio.to_thread(_to_wav_16k_mono, src)
 
         t0 = time.time()
-        results = _state["model"].transcribe(audio=str(wav), language=None)
+        async with _transcribe_lock:
+            results = await asyncio.to_thread(_state["model"].transcribe, audio=str(wav), language=None)
         elapsed_ms = int((time.time() - t0) * 1000)
 
     if not results:

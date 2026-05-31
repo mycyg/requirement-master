@@ -16,6 +16,7 @@ type Props = {
   leadUserId: string | null;
   collaboratorUserIds: string[];
   onChange: (next: { leadUserId: string | null; collaboratorUserIds: string[] }) => void;
+  disabled?: boolean;
 };
 
 function uniq(xs: string[]): string[] {
@@ -36,7 +37,7 @@ function availabilityLabel(u: UserOption): string {
   return "空闲";
 }
 
-export function AssigneeSelector({ leadUserId, collaboratorUserIds, onChange }: Props) {
+export function AssigneeSelector({ leadUserId, collaboratorUserIds, onChange, disabled = false }: Props) {
   const [search, setSearch] = useState("");
   const [users, setUsers] = useState<UserOption[]>([]);
   const [err, setErr] = useState<string | null>(null);
@@ -78,6 +79,7 @@ export function AssigneeSelector({ leadUserId, collaboratorUserIds, onChange }: 
   }, [users]);
 
   const setLead = (u: UserOption) => {
+    if (disabled) return;
     onChange({
       leadUserId: u.id,
       collaboratorUserIds: collaboratorUserIds.filter((id) => id !== u.id),
@@ -85,6 +87,7 @@ export function AssigneeSelector({ leadUserId, collaboratorUserIds, onChange }: 
   };
 
   const toggleCollab = (u: UserOption) => {
+    if (disabled) return;
     if (!leadUserId) {
       onChange({ leadUserId: u.id, collaboratorUserIds: [] });
       return;
@@ -100,6 +103,7 @@ export function AssigneeSelector({ leadUserId, collaboratorUserIds, onChange }: 
   };
 
   const remove = (id: string) => {
+    if (disabled) return;
     if (leadUserId === id) {
       const [nextLead, ...rest] = collaboratorUserIds;
       onChange({ leadUserId: nextLead || null, collaboratorUserIds: rest });
@@ -142,7 +146,8 @@ export function AssigneeSelector({ leadUserId, collaboratorUserIds, onChange }: 
                 <button
                   type="button"
                   onClick={() => remove(id)}
-                  className="h-5 w-5 grid place-items-center rounded-pill hover:bg-error-soft hover:text-error"
+                  disabled={disabled}
+                  className="h-5 w-5 grid place-items-center rounded-pill hover:bg-error-soft hover:text-error disabled:pointer-events-none disabled:opacity-40"
                   aria-label={`移除 ${u?.nickname || id}`}
                 >
                   <X className="h-3 w-3" />
@@ -158,6 +163,7 @@ export function AssigneeSelector({ leadUserId, collaboratorUserIds, onChange }: 
         placeholder="搜索用户"
         value={search}
         onChange={(e) => setSearch(e.target.value)}
+        disabled={disabled}
       />
 
       {err && <div className="text-caption text-error">{err}</div>}
@@ -191,7 +197,8 @@ export function AssigneeSelector({ leadUserId, collaboratorUserIds, onChange }: 
                   <button
                     type="button"
                     onClick={() => setLead(u)}
-                    className={`h-7 px-2 rounded-sm text-caption transition flex items-center gap-1 ${
+                    disabled={disabled}
+                    className={`h-7 px-2 rounded-sm text-caption transition flex items-center gap-1 disabled:pointer-events-none disabled:opacity-40 ${
                       isLead ? "bg-accent text-white" : "glass-quiet text-ink-soft hover:text-ink"
                     }`}
                   >
@@ -200,7 +207,7 @@ export function AssigneeSelector({ leadUserId, collaboratorUserIds, onChange }: 
                   <button
                     type="button"
                     onClick={() => toggleCollab(u)}
-                    disabled={isLead}
+                    disabled={disabled || isLead}
                     className={`h-7 px-2 rounded-sm text-caption transition flex items-center gap-1 disabled:opacity-40 ${
                       isCollab ? "bg-accent-soft text-accent border border-accent/20" : "glass-quiet text-ink-soft hover:text-ink"
                     }`}

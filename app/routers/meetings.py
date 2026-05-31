@@ -7,7 +7,7 @@ import logging
 import os
 import shutil
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +35,12 @@ router = APIRouter(prefix="/api", tags=["meetings"])
 logger = logging.getLogger(__name__)
 
 CHUNK_SIZE = 5 * 1024 * 1024
-MAX_BYTES = 1024 * 1024 * 1024
+MAX_BYTES = settings.meeting_max_bytes
+TEXT_MEETING_MAX_BYTES = 1024 * 1024
+
+
+class MeetingTranscriptionError(RuntimeError):
+    pass
 
 
 def _partial_dir(upload_id: str) -> Path:
@@ -54,6 +59,28 @@ def _meeting_dir(project_id: str, meeting_id: str) -> Path:
 
 def _expected_chunks(total_size: int) -> int:
     return max(1, (total_size + CHUNK_SIZE - 1) // CHUNK_SIZE)
+
+
+def _is_text_meeting(filename: str | None, mime: str | None) -> bool:
+    suffix = Path(filename or "").suffix.lower()
+    normalized_mime = (mime or "").lower()
+    return normalized_mime.startswith("text/") or suffix in {".txt", ".md"}
+
+
+def _decode_meeting_text(data: bytes) -> str:
+    if not data.strip():
+        raise MeetingTranscriptionError("会议文本为空，无法生成纪要")
+    encodings = ["utf-8-sig", "gb18030"]
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encodings.insert(0, "utf-16")
+    for encoding in encodings:
+        try:
+            decoded = data.decode(encoding).strip()
+        except UnicodeDecodeError:
+            continue
+        if decoded:
+            return decoded
+    raise MeetingTranscriptionError("会议文本编码无法识别，请保存为 UTF-8 后重新上传")
 
 
 def _expected_chunk_size(meta: dict[str, Any], idx: int) -> int:
@@ -151,7 +178,12 @@ def init_meeting_upload(
 ) -> MeetingChunkInitOut:
     _require_project(db, project_id)
     if payload.total_size > MAX_BYTES:
-        raise HTTPException(status_code=413, detail=f"file too large (>{MAX_BYTES} bytes)")
+        raise HTTPException(status_code=413, detail=f"file too large (max {MAX_BYTES} bytes)")
+    if _is_text_meeting(payload.filename, payload.mime) and payload.total_size > TEXT_MEETING_MAX_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"会议文本超过 {TEXT_MEETING_MAX_BYTES} 字节上限，请拆分后重新上传",
+        )
     if payload.total_chunks != _expected_chunks(payload.total_size):
         raise HTTPException(status_code=400, detail="total_chunks does not match configured chunk size")
     if payload.requirement_id:
@@ -212,6 +244,9 @@ async def upload_meeting_chunk(
                 h.update(piece)
                 written += len(piece)
     except HTTPException:
+        target.unlink(missing_ok=True)
+        raise
+    except BaseException:
         target.unlink(missing_ok=True)
         raise
     if written != expected_size:
@@ -365,31 +400,38 @@ async def _transcribe_or_decode(meeting: MeetingRecord) -> str:
     """Send the meeting audio to ASR. Streams from disk so a 1 GB recording
     doesn't get fully buffered into RAM (which would OOM the worker)."""
     path = Path(meeting.audio_path)
+    if _is_text_meeting(meeting.audio_filename or path.name, meeting.audio_mime):
+        try:
+            if path.stat().st_size > TEXT_MEETING_MAX_BYTES:
+                raise MeetingTranscriptionError("会议文本超过 1 MB 上限，请拆分后重新上传")
+            return _decode_meeting_text(path.read_bytes())
+        except MeetingTranscriptionError:
+            raise
+        except Exception as exc:
+            raise MeetingTranscriptionError(f"会议文本读取失败：{exc}") from exc
+
     try:
         # httpx supports passing an open file handle in `files`; it streams
         # the multipart body without buffering the whole file.
-        async with httpx.AsyncClient(timeout=90.0) as client:
+        timeout = httpx.Timeout(300.0, connect=10.0, read=300.0, write=300.0, pool=10.0)
+        async with httpx.AsyncClient(timeout=timeout) as client:
             with open(path, "rb") as fh:
                 files = {"audio": (meeting.audio_filename, fh, meeting.audio_mime or "audio/webm")}
                 resp = await client.post(f"{settings.asr_base_url}/transcribe", files=files)
-        if resp.status_code == 200:
+        if resp.status_code != 200:
+            raise MeetingTranscriptionError(f"ASR 服务返回 {resp.status_code}")
+        try:
             payload = resp.json()
-            text = str(payload.get("text") or "").strip()
-            if text:
-                return text
-    except Exception:
-        pass
-    # Plain-text fallback — read up to 1 MB only; if the file is actually
-    # binary audio we don't try to decode the whole thing.
-    try:
-        with open(path, "rb") as fh:
-            sample = fh.read(1024 * 1024)
-        decoded = sample.decode("utf-8", errors="ignore").strip()
-        if decoded:
-            return decoded
-    except Exception:
-        pass
-    return "ASR 服务暂时不可用，且录音无法直接解码。请人工补充会议转写文本后重新确认纪要。"
+        except ValueError as exc:
+            raise MeetingTranscriptionError("ASR 服务返回格式异常") from exc
+        text = str(payload.get("text") or "").strip()
+        if text:
+            return text
+        raise MeetingTranscriptionError("ASR 没有返回可用文本")
+    except MeetingTranscriptionError:
+        raise
+    except Exception as exc:
+        raise MeetingTranscriptionError(f"ASR 转写失败：{exc}") from exc
 
 
 @router.get("/meetings/{meeting_id}", response_model=MeetingOut)
@@ -443,12 +485,14 @@ async def confirm_meeting_insight(
     if already_done:
         return _insight_out(insight)
     _require_project(db, meeting.project_id)
-    # Atomic CAS — double-click on "confirm" would otherwise pass the
-    # `!= "pending"` check twice, both bump project.next_seq, both
-    # insert duplicate Requirement rows. The CAS also accepts a confirmed-
-    # but-stranded insight so a manual retry can complete the work.
+    # Atomic claim — double-clicks or two devices must not both create a
+    # Requirement. Requirement-creating insights move through a transient
+    # `creating_requirement` status; failures below reset them to confirmed
+    # with no requirement so the UI retry path can pick them up again.
     from sqlalchemy import and_, or_
     from sqlalchemy import update as sql_update
+    claim_status = "creating_requirement" if creates_requirement else "confirmed"
+    stale_claim_cutoff = datetime.utcnow() - timedelta(minutes=10)
     cas_filter = MeetingInsight.status == "pending"
     if creates_requirement:
         cas_filter = or_(
@@ -457,20 +501,26 @@ async def confirm_meeting_insight(
                 MeetingInsight.status == "confirmed",
                 MeetingInsight.created_requirement_id.is_(None),
             ),
+            and_(
+                MeetingInsight.status == "creating_requirement",
+                MeetingInsight.created_requirement_id.is_(None),
+                MeetingInsight.confirmed_at < stale_claim_cutoff,
+            ),
         )
     cas = db.execute(
         sql_update(MeetingInsight)
         .where(MeetingInsight.id == insight_id, cas_filter)
-        .values(status="confirmed", confirmed_by_user_id=user.id, confirmed_at=datetime.utcnow())
+        .values(status=claim_status, confirmed_by_user_id=user.id, confirmed_at=datetime.utcnow())
     )
     if cas.rowcount == 0:
         db.rollback()
         # Someone else won the race — return the latest state.
         db.refresh(insight)
         return _insight_out(insight)
-    # Persist the state transition before creating the draft requirement.
-    # If the later requirement-code allocation rolls back, the insight stays
-    # `confirmed-without-requirement` and a retry can pick it back up.
+    # Persist the claim before creating the draft requirement. This closes the
+    # confirmed+NULL window where a second device could also pass CAS and
+    # create a duplicate Requirement. If creation fails, reset to confirmed
+    # without a requirement so the retry UI remains usable.
     db.commit()
     insight = db.query(MeetingInsight).filter(MeetingInsight.id == insight_id).first()
     if not insight:
@@ -507,6 +557,7 @@ async def confirm_meeting_insight(
             try:
                 db.flush()
                 insight.created_requirement_id = req.id
+                insight.status = "confirmed"
                 break
             except IntegrityError as e:
                 db.rollback()
@@ -521,9 +572,19 @@ async def confirm_meeting_insight(
                 # insight as `confirmed-without-requirement` so the user can
                 # click 确认 again and the CAS above will accept the retry.
                 db.rollback()
+                failed_insight = db.query(MeetingInsight).filter(MeetingInsight.id == insight_id).first()
+                if failed_insight:
+                    failed_insight.status = "confirmed"
+                    failed_insight.created_requirement_id = None
+                    db.commit()
                 logger.exception("confirm_meeting_insight: failed to create requirement for insight %s", insight_id)
                 raise HTTPException(status_code=500, detail=f"could not create requirement: {e}") from e
         else:
+            failed_insight = db.query(MeetingInsight).filter(MeetingInsight.id == insight_id).first()
+            if failed_insight:
+                failed_insight.status = "confirmed"
+                failed_insight.created_requirement_id = None
+                db.commit()
             raise HTTPException(status_code=500, detail=f"could not allocate requirement code: {last_err}")
     # status/confirmed_by/confirmed_at were already set atomically by the
     # CAS above; just commit any insight.created_requirement_id update.

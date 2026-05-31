@@ -19,6 +19,8 @@ export function useReqStream(reqId: string | undefined, customFetch?: ReqStreamF
   const [latestStatus, setLatestStatus] = useState<string | null>(null);
 
   useEffect(() => {
+    setEvents([]);
+    setLatestStatus(null);
     if (!reqId) return;
     const ctrl = new AbortController();
     let alive = true;

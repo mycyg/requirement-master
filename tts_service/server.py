@@ -10,6 +10,7 @@ import io
 import os
 import sys
 import time
+import threading
 from contextlib import asynccontextmanager
 
 # Make sibling CosyVoice repo importable (its modules are not in site-packages)
@@ -35,6 +36,7 @@ DEFAULT_VOICE = os.environ.get("COSY_DEFAULT_VOICE", "male")
 SAMPLE_RATE = 22050  # CosyVoice3 output sample rate
 
 _state: dict = {"model": None, "voices": [], "ready": False, "error": None}
+_infer_lock = threading.Lock()
 
 
 def _load():
@@ -101,11 +103,12 @@ def tts(payload: TTSIn) -> Response:
     chunks: list = []
     t0 = time.time()
     try:
-        for res in _state["model"].inference_zero_shot(
-            text, "", "", zero_shot_spk_id=voice, stream=False,
-        ):
-            arr = res["tts_speech"].cpu().numpy().squeeze()
-            chunks.append(arr)
+        with _infer_lock:
+            for res in _state["model"].inference_zero_shot(
+                text, "", "", zero_shot_spk_id=voice, stream=False,
+            ):
+                arr = res["tts_speech"].cpu().numpy().squeeze()
+                chunks.append(arr)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"inference failed: {type(e).__name__}: {e}")
 

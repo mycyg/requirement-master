@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
   AlertCircle,
@@ -51,54 +51,132 @@ export function NewRequirement() {
   const [reqId, setReqId] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [busy, setBusy] = useState(false);
+  const [attachmentBusy, setAttachmentBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const currentProjectRef = useRef(projectId);
+  const draftSeqRef = useRef(0);
+  const goNextBusyRef = useRef(false);
+  const goNextSeqRef = useRef(0);
+  const attachmentBusyRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  useEffect(() => {
+    currentProjectRef.current = projectId;
+    draftSeqRef.current++;
+    goNextSeqRef.current++;
+    goNextBusyRef.current = false;
+    attachmentBusyRef.current = false;
+    setStep(0);
+    setDesc("");
+    setPriority("normal");
+    setLeadUserId(null);
+    setCollaboratorUserIds([]);
+    setStartAt("");
+    setDueAt("");
+    setEstimateHours("");
+    setEstimateConfidence("medium");
+    setReqId(null);
+    setAttachments([]);
+    setBusy(false);
+    setAttachmentBusy(false);
+    setErr(null);
+  }, [projectId]);
+
+  const setAttachmentUploadBusy = useCallback((next: boolean) => {
+    attachmentBusyRef.current = next;
+    if (!mountedRef.current) return;
+    setAttachmentBusy(next);
+  }, []);
+
+  const blockIfUploading = useCallback((): boolean => {
+    if (!attachmentBusyRef.current) return false;
+    setErr("附件还在上传中，完成后再继续，避免 AI 澄清时漏文件。");
+    return true;
+  }, []);
+
+  const isCurrentProject = (targetProjectId: string | undefined) =>
+    !!targetProjectId &&
+    mountedRef.current &&
+    currentProjectRef.current === targetProjectId &&
+    window.location.pathname === `/p/${targetProjectId}/new`;
 
   const canNext =
     (step === 0 && desc.trim().length > 0) ||
     step === 1 ||
     (step === 2 && !!dueAt) ||
-    step === 3 ||
+    (step === 3 && !attachmentBusy) ||
     step === 4;
 
   const goNext = async () => {
-    setErr(null);
-    // Validate per step
-    if (step === 0 && !desc.trim()) {
-      setErr("先写一下要做什么。");
-      return;
-    }
-    if (step === 2 && !dueAt) {
-      setErr("截止时间是这事情存在的前提，请先填上。");
-      return;
-    }
-    // Create draft right after the due step (we have everything required).
-    if (step === 2 && !reqId && projectId) {
-      setBusy(true);
-      try {
-        const r = await api.createRequirement(projectId, {
-          raw_description: desc.trim(),
-          priority,
-          lead_user_id: leadUserId,
-          collaborator_user_ids: collaboratorUserIds,
-          start_at: startAt ? new Date(startAt).toISOString() : null,
-          due_at: dueAt ? new Date(dueAt).toISOString() : null,
-          estimate_hours: estimateHours ? Number(estimateHours) : null,
-          estimate_confidence: estimateHours ? estimateConfidence : null,
-        });
-        setReqId(r.id);
-      } catch (e: any) {
-        setErr(String(e));
-        setBusy(false);
+    const targetProjectId = projectId;
+    if (goNextBusyRef.current) return;
+    const lockSeq = ++goNextSeqRef.current;
+    goNextBusyRef.current = true;
+    const releaseLock = () => {
+      if (goNextSeqRef.current === lockSeq) goNextBusyRef.current = false;
+    };
+    try {
+      if (!isCurrentProject(targetProjectId)) return;
+      setErr(null);
+      if (step === 3 && blockIfUploading()) return;
+      // Validate per step
+      if (step === 0 && !desc.trim()) {
+        setErr("先写一下要做什么。");
         return;
       }
-      setBusy(false);
+      if (step === 2 && !dueAt) {
+        setErr("截止时间是这事情存在的前提，请先填上。");
+        return;
+      }
+      // Create draft right after the due step (we have everything required).
+      if (step === 2 && !reqId && targetProjectId) {
+        const seq = ++draftSeqRef.current;
+        const isCurrentDraft = () =>
+          mountedRef.current &&
+          draftSeqRef.current === seq &&
+          isCurrentProject(targetProjectId);
+        setBusy(true);
+        try {
+          const r = await api.createRequirement(targetProjectId, {
+            raw_description: desc.trim(),
+            priority,
+            lead_user_id: leadUserId,
+            collaborator_user_ids: collaboratorUserIds,
+            start_at: startAt ? new Date(startAt).toISOString() : null,
+            due_at: dueAt ? new Date(dueAt).toISOString() : null,
+            estimate_hours: estimateHours ? Number(estimateHours) : null,
+            estimate_confidence: estimateHours ? estimateConfidence : null,
+          });
+          if (!isCurrentDraft()) return;
+          setReqId(r.id);
+        } catch (e: any) {
+          if (isCurrentDraft()) setErr(String(e));
+          return;
+        } finally {
+          if (isCurrentDraft()) setBusy(false);
+        }
+      }
+      if (!isCurrentProject(targetProjectId)) return;
+      setStep((s) => Math.min(STEPS.length - 1, s + 1));
+    } finally {
+      window.setTimeout(releaseLock, 0);
     }
-    setStep((s) => Math.min(STEPS.length - 1, s + 1));
   };
 
-  const goBack = () => setStep((s) => Math.max(0, s - 1));
+  const goBack = () => {
+    if (!isCurrentProject(projectId)) return;
+    if (step === 3 && blockIfUploading()) return;
+    setStep((s) => Math.max(0, s - 1));
+  };
 
   const startClarify = () => {
+    if (!isCurrentProject(projectId)) return;
+    if (blockIfUploading()) return;
     if (reqId) nav(`/r/${reqId}/clarify`);
   };
 
@@ -110,7 +188,16 @@ export function NewRequirement() {
       </h1>
 
       <div className="mt-6">
-        <Stepper steps={STEPS} current={step} onJump={(i) => i <= step && setStep(i)} />
+        <Stepper
+          steps={STEPS}
+          current={step}
+          onJump={(i) => {
+            if (!isCurrentProject(projectId)) return;
+            if (i === step || i > step) return;
+            if (blockIfUploading()) return;
+            setStep(i);
+          }}
+        />
       </div>
 
       <section className="paper-surface mt-8 p-5 sm:p-6">
@@ -229,7 +316,11 @@ export function NewRequirement() {
             </p>
             {reqId ? (
               <>
-                <FileUpload reqId={reqId} onUploaded={(a) => setAttachments((xs) => [...xs, a])} />
+                <FileUpload
+                  reqId={reqId}
+                  onUploaded={(a) => setAttachments((xs) => [...xs, a])}
+                  onBusyChange={setAttachmentUploadBusy}
+                />
                 {attachments.length > 0 && (
                   <ul className="paper-panel divide-y divide-stone-200/80 overflow-hidden">
                     {attachments.map((a) => (
@@ -261,7 +352,7 @@ export function NewRequirement() {
               <p className="mt-1 text-sm text-stone-500">
                 接下来 AI 助理会跟你聊几轮，把需求打磨成一份清晰的描述，之后再投递给负责人或公开池。
               </p>
-              <button className="button-accent mt-5" onClick={startClarify} disabled={!reqId}>
+              <button className="button-accent mt-5" onClick={startClarify} disabled={!reqId || attachmentBusy}>
                 <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
                 下一步：跟 AI 聊聊
               </button>
@@ -278,13 +369,13 @@ export function NewRequirement() {
 
         {step < 4 && (
           <div className="mt-6 flex items-center justify-between gap-3">
-            <button className="button-secondary" disabled={step === 0 || busy} onClick={goBack}>
+            <button className="button-secondary" disabled={step === 0 || busy || attachmentBusy} onClick={goBack}>
               <ArrowLeft className="h-4 w-4" aria-hidden="true" />
               上一步
             </button>
-            <button className="button-primary" disabled={!canNext || busy} onClick={goNext}>
-              {busy ? "保存中…" : step === 2 && !reqId ? "保存并继续" : "下一步"}
-              {!busy && <ArrowRight className="h-4 w-4" aria-hidden="true" />}
+            <button className="button-primary" disabled={!canNext || busy || attachmentBusy} onClick={goNext}>
+              {attachmentBusy ? "附件上传中" : busy ? "保存中…" : step === 2 && !reqId ? "保存并继续" : "下一步"}
+              {!busy && !attachmentBusy && <ArrowRight className="h-4 w-4" aria-hidden="true" />}
             </button>
           </div>
         )}

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { cloneElement, isValidElement, useEffect, useId, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactElement, type ReactNode } from "react";
 import { cn } from "./cn";
 
 export interface DropdownMenuProps {
@@ -13,6 +13,7 @@ export interface DropdownMenuProps {
 export function DropdownMenu({ trigger, children, align = "start", className }: DropdownMenuProps) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const menuId = useId();
 
   useEffect(() => {
     if (!open) return;
@@ -28,12 +29,38 @@ export function DropdownMenu({ trigger, children, align = "start", className }: 
     };
   }, [open]);
 
+  const triggerNode = isValidElement(trigger)
+    ? cloneElement(trigger as ReactElement<any>, {
+        "aria-haspopup": "menu",
+        "aria-expanded": open,
+        "aria-controls": open ? menuId : undefined,
+        onClick: (e: ReactMouseEvent) => {
+          (trigger as ReactElement<any>).props.onClick?.(e);
+          setOpen((x) => !x);
+        },
+      })
+    : (
+      <button
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-controls={open ? menuId : undefined}
+        onClick={() => setOpen((x) => !x)}
+      >
+        {trigger}
+      </button>
+    );
+
   return (
     <div ref={rootRef} className={cn("relative inline-block", className)}>
-      <span onClick={() => setOpen((x) => !x)}>{trigger}</span>
+      {triggerNode}
       {open && (
         <div
+          id={menuId}
           role="menu"
+          onClick={(e) => {
+            if ((e.target as HTMLElement).closest('[role="menuitem"]')) setOpen(false);
+          }}
           className={cn(
             "absolute z-40 mt-1 min-w-[180px] glass-strong rounded-md p-1 anim-scale-in",
             align === "end" ? "right-0" : "left-0",

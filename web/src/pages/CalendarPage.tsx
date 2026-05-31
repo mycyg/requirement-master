@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { CalendarDays, Clock3, ListChecks, Plus, Trash2, Users } from "lucide-react";
 import { api } from "@/lib/api";
 import type { ScheduleEvent, UserOption } from "@/lib/types";
@@ -35,54 +35,87 @@ export function CalendarPage() {
   const [title, setTitle] = useState("");
   const [endAt, setEndAt] = useState(localInput(new Date(Date.now() + 60 * 60 * 1000)));
   const [participantIds, setParticipantIds] = useState<string[]>([]);
+  const [pinnedEventIds, setPinnedEventIds] = useState<Set<string>>(() => new Set());
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const busyRef = useRef(false);
+  const loadSeqRef = useRef(0);
+  const mountedRef = useRef(false);
 
-  const load = async () => {
+  const mergeEvents = (rows: ScheduleEvent[], pinned?: ScheduleEvent | null) => {
+    const merged = pinned && !rows.some((event) => event.id === pinned.id) ? [pinned, ...rows] : rows;
+    return merged.sort((a, b) => a.end_at.localeCompare(b.end_at));
+  };
+
+  const load = async (pinned?: ScheduleEvent | null) => {
+    const seq = ++loadSeqRef.current;
     const start = new Date();
     start.setDate(start.getDate() - 31);
     const end = new Date();
     end.setDate(end.getDate() + 62);
-    const [nextEvents, nextUsers] = await Promise.all([
-      api.listCalendarEvents({ start: start.toISOString(), end: end.toISOString() }),
-      api.listUsers(""),
-    ]);
-    setEvents(nextEvents.sort((a, b) => a.end_at.localeCompare(b.end_at)));
-    setUsers(nextUsers);
+    try {
+      const [nextEvents, nextUsers] = await Promise.all([
+        api.listCalendarEvents({ start: start.toISOString(), end: end.toISOString() }),
+        api.listUsers(""),
+      ]);
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
+      setEvents(mergeEvents(nextEvents, pinned));
+      setUsers(nextUsers);
+      setErr(null);
+    } catch (e: any) {
+      if (mountedRef.current && seq === loadSeqRef.current) setErr(String(e));
+    }
   };
 
-  useEffect(() => { load().catch((e) => setErr(String(e))); }, []);
+  useEffect(() => {
+    mountedRef.current = true;
+    load();
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current++;
+      busyRef.current = false;
+    };
+  }, []);
 
   const visibleEvents = useMemo(() => {
     const now = new Date();
     const start = new Date(now);
-    if (view === "week") start.setDate(now.getDate() - now.getDay() + 1);
+    if (view === "week") {
+      const day = now.getDay();
+      start.setDate(now.getDate() + (day === 0 ? -6 : 1 - day));
+    }
     if (view === "month") start.setDate(1);
     start.setHours(0, 0, 0, 0);
     const end = new Date(start);
     end.setDate(start.getDate() + (view === "month" ? 42 : view === "week" ? 7 : 365));
     if (view === "list") return events;
     return events.filter((e) => {
-      const t = eventDate(e.end_at).getTime();
-      return t >= start.getTime() && t <= end.getTime();
+      if (pinnedEventIds.has(e.id)) return true;
+      const eventStart = e.start_at ? eventDate(e.start_at).getTime() : eventDate(e.end_at).getTime();
+      const eventEnd = eventDate(e.end_at).getTime();
+      return eventEnd >= start.getTime() && eventStart < end.getTime();
     });
-  }, [events, view]);
+  }, [events, pinnedEventIds, view]);
 
   const create = async () => {
-    if (!title.trim() || !endAt) return;
+    if (!title.trim() || !endAt || busyRef.current) return;
+    busyRef.current = true;
     setBusy(true); setErr(null);
     try {
-      await api.createCalendarEvent({
+      const created = await api.createCalendarEvent({
         title: title.trim(),
         end_at: isoLocal(endAt),
         participant_user_ids: participantIds,
       });
+      if (mountedRef.current) setPinnedEventIds((ids) => new Set(ids).add(created.id));
+      if (mountedRef.current) setEvents((rows) => mergeEvents(rows, created));
       setTitle("");
       setParticipantIds([]);
-      await load();
+      await load(created);
     } catch (e: any) {
       setErr(String(e));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
@@ -90,14 +123,23 @@ export function CalendarPage() {
   const remove = async (event: ScheduleEvent) => {
     // Confirm before destructive delete — single trash click was too easy
     // to fire by accident on a touch-pad.
-    if (!window.confirm(`确定删除事件「${event.title}」？`)) return;
+    if (busyRef.current || !window.confirm(`确定删除事件「${event.title}」？`)) return;
+    busyRef.current = true;
     setBusy(true); setErr(null);
     try {
       await api.deleteCalendarEvent(event.id);
+      if (mountedRef.current) {
+        setPinnedEventIds((ids) => {
+          const next = new Set(ids);
+          next.delete(event.id);
+          return next;
+        });
+      }
       await load();
     } catch (e: any) {
       setErr(String(e));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };

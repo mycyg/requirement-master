@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type SetStateAction } from "react";
 import type { AgentParsed } from "../api/types";
 
 type StreamState = {
@@ -22,16 +22,23 @@ export function useChatStream(req_id: string, customFetch?: ChatFetch) {
     thinking: "", text: "", parsed: null, error: null, done: false, running: false,
   });
   const abortRef = useRef<AbortController | null>(null);
+  const runSeqRef = useRef(0);
 
   const reset = useCallback(() => {
+    runSeqRef.current += 1;
+    abortRef.current?.abort();
     setState({ thinking: "", text: "", parsed: null, error: null, done: false, running: false });
   }, []);
 
   const run = useCallback(async (opts: { force_summarize?: boolean } = {}) => {
     abortRef.current?.abort();
+    const seq = ++runSeqRef.current;
+    const applyState = (next: SetStateAction<StreamState>) => {
+      if (runSeqRef.current === seq) setState(next);
+    };
     const ctrl = new AbortController();
     abortRef.current = ctrl;
-    setState({ thinking: "", text: "", parsed: null, error: null, done: false, running: true });
+    applyState({ thinking: "", text: "", parsed: null, error: null, done: false, running: true });
 
     let resp: Response;
     try {
@@ -43,13 +50,13 @@ export function useChatStream(req_id: string, customFetch?: ChatFetch) {
         signal: ctrl.signal,
       });
     } catch (e: any) {
-      setState((s) => ({ ...s, running: false, error: String(e) }));
+      applyState((s) => ({ ...s, running: false, error: String(e) }));
       return;
     }
 
     if (!resp.ok || !resp.body) {
       const body = await resp.text().catch(() => "");
-      setState((s) => ({ ...s, running: false, error: `${resp.status} ${resp.statusText}${body ? `: ${body.slice(0, 200)}` : ""}` }));
+      applyState((s) => ({ ...s, running: false, error: `${resp.status} ${resp.statusText}${body ? `: ${body.slice(0, 200)}` : ""}` }));
       return;
     }
 
@@ -71,7 +78,7 @@ export function useChatStream(req_id: string, customFetch?: ChatFetch) {
       const ev = event;
       const d = data;
       event = ""; data = "";
-      setState((s) => {
+      applyState((s) => {
         if (ev === "thinking") return { ...s, thinking: s.thinking + d };
         if (ev === "text") return { ...s, text: s.text + d };
         if (ev === "parsed") {
@@ -113,23 +120,30 @@ export function useChatStream(req_id: string, customFetch?: ChatFetch) {
       flush();
     } catch (e: any) {
       if (ctrl.signal.aborted) return;
-      setState((s) => ({ ...s, running: false, error: String(e) }));
+      applyState((s) => ({ ...s, running: false, error: String(e) }));
     } finally {
       // Release the body lock so the response can be GC'd, even if we
       // bailed before reading EOF (network error, AbortController, etc).
       try { await reader.cancel(); } catch { /* ignore */ }
-      setState((s) => s.running ? { ...s, running: false } : s);
+      applyState((s) => s.running ? { ...s, running: false } : s);
     }
   }, [req_id, customFetch]);
 
   const cancel = useCallback(() => {
+    runSeqRef.current += 1;
     abortRef.current?.abort();
     setState((s) => ({ ...s, running: false }));
   }, []);
 
-  // Cancel any in-flight SSE on unmount so a route change mid-stream doesn't
-  // leak the response body lock (and doesn't continue to charge the LLM).
-  useEffect(() => () => { abortRef.current?.abort(); }, []);
+  // Cancel any in-flight SSE on req change/unmount so a route change mid-stream
+  // cannot let the old requirement's parsed event paint the new page.
+  useEffect(() => {
+    runSeqRef.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setState({ thinking: "", text: "", parsed: null, error: null, done: false, running: false });
+    return () => { abortRef.current?.abort(); };
+  }, [req_id]);
 
   return { ...state, run, cancel, reset };
 }

@@ -9,7 +9,9 @@ use tauri::{AppHandle, Emitter, Manager};
 const ALLOWED_HOSTS: &[&str] = &["r", "p", "inbox", "settings", "me"];
 
 pub fn handle(app: &AppHandle, url: &str) {
-    let Some(u) = url::Url::parse(url).ok() else { return };
+    let Some(u) = url::Url::parse(url).ok() else {
+        return;
+    };
     let Some(host) = u.host_str() else { return };
     if !ALLOWED_HOSTS.contains(&host) {
         tracing::warn!("deep-link rejected unknown host: {host}");
@@ -26,7 +28,11 @@ pub fn handle(app: &AppHandle, url: &str) {
         .collect();
     let path = format!("/{}/{}", host, safe_segments.join("/"));
     let clean_path = path.trim_end_matches('/').to_string();
-    let final_path = if clean_path.is_empty() { format!("/{host}") } else { clean_path };
+    let final_path = if clean_path.is_empty() {
+        format!("/{host}")
+    } else {
+        clean_path
+    };
 
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();

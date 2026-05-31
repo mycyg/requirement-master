@@ -1,22 +1,56 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, Download, FileText, Package, RotateCcw } from "lucide-react";
 import { api } from "@/lib/api";
 import type { Delivery, Requirement } from "@/lib/types";
 import { VoiceButton } from "@/components/VoiceButton";
 
+const DELIVERY_DOC_PLACEHOLDER = "（AI 正在撰写交付文档…）";
+
 export function DeliverablesTab({ req, canReview = false, onChange }: {
   req: Requirement;
   canReview?: boolean;
-  onChange: () => void;
+  onChange: () => void | Promise<void>;
 }) {
   const [deliveries, setDeliveries] = useState<Delivery[] | null>(null);
   const [showRevision, setShowRevision] = useState(false);
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
+  const [reviewLocked, setReviewLocked] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
+  const reqIdRef = useRef<string | null>(req.id);
+  const actionBusyRef = useRef(false);
 
-  const refresh = () => api.listDeliveries(req.id).then(setDeliveries).catch((e) => setErr(String(e)));
-  useEffect(() => { refresh(); }, [req.id, req.status]);
+  const refresh = useCallback(() => {
+    const reqId = req.id;
+    const seq = ++loadSeqRef.current;
+    setErr(null);
+    return api
+      .listDeliveries(reqId)
+      .then((rows) => {
+        if (seq === loadSeqRef.current && reqIdRef.current === reqId) setDeliveries(rows);
+      })
+      .catch((e) => {
+        if (seq === loadSeqRef.current && reqIdRef.current === reqId) setErr(String(e));
+      });
+  }, [req.id]);
+
+  useEffect(() => {
+    reqIdRef.current = req.id;
+    setDeliveries(null);
+    setShowRevision(false);
+    setReason("");
+    setReviewLocked(false);
+    actionBusyRef.current = false;
+    setBusy(false);
+    setErr(null);
+    refresh();
+    return () => {
+      loadSeqRef.current++;
+      reqIdRef.current = null;
+      actionBusyRef.current = false;
+    };
+  }, [req.id, req.status, refresh]);
 
   if (!deliveries && err) {
     return (
@@ -32,29 +66,45 @@ export function DeliverablesTab({ req, canReview = false, onChange }: {
   }
 
   const accept = async () => {
+    if (actionBusyRef.current) return;
+    const activeReqId = req.id;
+    actionBusyRef.current = true;
     setBusy(true); setErr(null);
     try {
-      await api.acceptDelivery(req.id);
-      onChange();
+      await api.acceptDelivery(activeReqId);
+      if (reqIdRef.current === activeReqId) {
+        setReviewLocked(true);
+        await onChange();
+      }
     } catch (e: any) {
-      setErr(String(e));
+      if (reqIdRef.current === activeReqId) setErr(String(e));
     } finally {
-      setBusy(false);
+      if (reqIdRef.current === activeReqId) {
+        actionBusyRef.current = false;
+        setBusy(false);
+      }
     }
   };
 
   const submitRevision = async () => {
-    if (!reason.trim()) return;
+    if (!reason.trim() || actionBusyRef.current) return;
+    const activeReqId = req.id;
+    actionBusyRef.current = true;
     setBusy(true); setErr(null);
     try {
-      await api.requestRevision(req.id, reason.trim());
+      await api.requestRevision(activeReqId, reason.trim());
+      if (reqIdRef.current !== activeReqId) return;
       setShowRevision(false);
       setReason("");
-      onChange();
+      setReviewLocked(true);
+      await onChange();
     } catch (e: any) {
-      setErr(String(e));
+      if (reqIdRef.current === activeReqId) setErr(String(e));
     } finally {
-      setBusy(false);
+      if (reqIdRef.current === activeReqId) {
+        actionBusyRef.current = false;
+        setBusy(false);
+      }
     }
   };
 
@@ -83,7 +133,7 @@ export function DeliverablesTab({ req, canReview = false, onChange }: {
             </a>
           </div>
 
-          {d.delivery_doc_md && (
+          {d.delivery_doc_md && d.delivery_doc_md.trim() !== DELIVERY_DOC_PLACEHOLDER && (
             <details open={idx === 0} className="mt-4">
               <summary className="cursor-pointer text-xs font-semibold uppercase tracking-[0.12em] text-[#4e7146]">
                 <FileText className="mr-1.5 inline h-3.5 w-3.5" aria-hidden="true" />
@@ -104,7 +154,7 @@ export function DeliverablesTab({ req, canReview = false, onChange }: {
                       <span className="text-xs text-stone-400">{f.size}B</span>
                       <a
                         href={`/api/deliveries/${d.id}/files/${encodeURI(f.name)}`}
-                        className="link-subtle text-xs text-[#405f78]"
+                        className="link-subtle text-xs"
                         download
                       >
                         <Download className="h-3.5 w-3.5" aria-hidden="true" />
@@ -121,7 +171,7 @@ export function DeliverablesTab({ req, canReview = false, onChange }: {
             <div className="mt-5 flex flex-wrap items-center gap-3 border-t border-stone-200 pt-4">
               <button
                 className="button border-[#4e7146] bg-[#5f8358] text-white hover:bg-[#4e7146]"
-                disabled={busy}
+                disabled={busy || reviewLocked}
                 onClick={accept}
               >
                 <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
@@ -129,7 +179,7 @@ export function DeliverablesTab({ req, canReview = false, onChange }: {
               </button>
               <button
                 className="button-accent"
-                disabled={busy}
+                disabled={busy || reviewLocked}
                 onClick={() => setShowRevision((v) => !v)}
               >
                 <RotateCcw className="h-4 w-4" aria-hidden="true" />
@@ -149,7 +199,7 @@ export function DeliverablesTab({ req, canReview = false, onChange }: {
                       <VoiceButton onText={(t) => setReason((s) => (s ? s + " " : "") + t)} />
                       <button
                         className="button-accent min-h-9 px-3 py-1.5 text-xs"
-                        disabled={!reason.trim() || busy}
+                        disabled={!reason.trim() || busy || reviewLocked}
                         onClick={submitRevision}
                       >
                         提交返工

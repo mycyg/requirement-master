@@ -26,6 +26,10 @@ export async function listen<T = unknown>(
   event: string,
   handler: (payload: T) => void,
 ): Promise<() => void> {
+  const mock = (window as any).__YQGL_MOCK_LISTEN__;
+  if (typeof mock === "function") {
+    return mock(event, handler) as Promise<() => void>;
+  }
   if (!isTauri()) {
     return () => {};
   }

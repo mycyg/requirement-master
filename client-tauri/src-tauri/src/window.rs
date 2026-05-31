@@ -9,7 +9,9 @@ use window_vibrancy::{apply_acrylic, apply_mica};
 use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial, NSVisualEffectState};
 
 pub fn decorate<R: Runtime>(app: &tauri::AppHandle<R>) {
-    let Some(window) = app.get_webview_window("main") else { return };
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
 
     #[cfg(target_os = "windows")]
     {
