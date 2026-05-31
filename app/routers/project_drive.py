@@ -670,15 +670,16 @@ def _copy_item(
             src = Path(source_version.storage_path)
             dest = _drive_file_path(copied.project_id, copied.id, version.id, copied.name)
             if src.exists():
-                shutil.copy2(src, dest)
+                # Track BEFORE the copy so a partial copy2 (disk-full) is cleaned up too.
                 if _written is not None:
                     _written.append(str(dest))
+                shutil.copy2(src, dest)
             version.storage_path = str(dest)
             if source_version.parsed_text_path and Path(source_version.parsed_text_path).exists():
                 text_dest = _full_text_path(copied.project_id, copied.id, version.id)
-                shutil.copy2(source_version.parsed_text_path, text_dest)
                 if _written is not None:
                     _written.append(str(text_dest))
+                shutil.copy2(source_version.parsed_text_path, text_dest)
                 version.parsed_text_path = str(text_dest)
             copied.current_version_id = version.id
     else:
@@ -1050,8 +1051,8 @@ def finalize_drive_upload(
         version.parsed_text = preview or None
         if full:
             full_path = _full_text_path(project_id, item.id, version.id)
-            full_path.write_text(full, encoding="utf-8")
             full_text_written = full_path
+            full_path.write_text(full, encoding="utf-8")
             version.parsed_text_path = str(full_path)
         item.current_version_id = version.id
         item.updated_by_user_id = user.id

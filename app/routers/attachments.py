@@ -260,8 +260,8 @@ def finalize_upload(
         db.flush()
         if full:
             full_path = _full_text_path(req_id, att.id)
-            full_path.write_text(full, encoding="utf-8")
             full_text_written = full_path
+            full_path.write_text(full, encoding="utf-8")
             att.parsed_text_path = str(full_path)
         log_activity(
             db, requirement_id=r.id, actor_nickname=user.nickname,
@@ -339,8 +339,8 @@ async def upload_simple(
         db.flush()
         if full:
             full_path = _full_text_path(r.id, att.id)
-            full_path.write_text(full, encoding="utf-8")
             full_text_written = full_path
+            full_path.write_text(full, encoding="utf-8")
             att.parsed_text_path = str(full_path)
         log_activity(
             db, requirement_id=r.id, actor_nickname=user.nickname,
