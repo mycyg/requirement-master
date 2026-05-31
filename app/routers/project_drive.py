@@ -1034,31 +1034,31 @@ def finalize_drive_upload(
 
     version.storage_path = str(final_path)
     version.sha256 = h.hexdigest()
-    full = ""
-    preview, full = _parse_if_small(item.name, version.mime, final_path, total)
-    version.parsed_text = preview or None
-    if full:
-        full_path = _full_text_path(project_id, item.id, version.id)
-        full_path.write_text(full, encoding="utf-8")
-        version.parsed_text_path = str(full_path)
-
-    item.current_version_id = version.id
-    item.updated_by_user_id = user.id
-    item.updated_at = datetime.utcnow()
-    if op_type == "replace":
-        _record_op(db, project_id, user, op_type, {
-            "item_id": item.id,
-            "previous_version_id": previous_version_id,
-            "new_version_id": version.id,
-        })
-    else:
-        _record_op(db, project_id, user, op_type, {"item_ids": [item.id]})
-    # Capture blob paths before commit: if the commit rolls back (SQLite busy /
-    # disk-full at WAL checkpoint), the version/item rows vanish but the files
-    # we just wrote would orphan with no GC — mirror the merge-failure cleanup
-    # above and remove them before re-raising.
-    full_text_written = Path(version.parsed_text_path) if version.parsed_text_path else None
+    # Everything from here to the commit can fail — write_text (disk-full) or the
+    # commit rolling back (SQLite busy / disk-full at WAL checkpoint). On any such
+    # failure the version/item rows roll back but the merged blob (and the
+    # full-text sidecar) would orphan with no GC — unlink them before re-raising
+    # so on-disk state matches the DB. (Same orphan family as meetings/attachments.)
+    full_text_written: Path | None = None
     try:
+        preview, full = _parse_if_small(item.name, version.mime, final_path, total)
+        version.parsed_text = preview or None
+        if full:
+            full_path = _full_text_path(project_id, item.id, version.id)
+            full_path.write_text(full, encoding="utf-8")
+            full_text_written = full_path
+            version.parsed_text_path = str(full_path)
+        item.current_version_id = version.id
+        item.updated_by_user_id = user.id
+        item.updated_at = datetime.utcnow()
+        if op_type == "replace":
+            _record_op(db, project_id, user, op_type, {
+                "item_id": item.id,
+                "previous_version_id": previous_version_id,
+                "new_version_id": version.id,
+            })
+        else:
+            _record_op(db, project_id, user, op_type, {"item_ids": [item.id]})
         db.commit()
     except BaseException:
         final_path.unlink(missing_ok=True)

@@ -253,16 +253,27 @@ def finalize_upload(
     db.add(att)
     db.flush()
 
-    if full:
-        full_path = _full_text_path(req_id, att.id)
-        full_path.write_text(full, encoding="utf-8")
-        att.parsed_text_path = str(full_path)
-
-    log_activity(
-        db, requirement_id=r.id, actor_nickname=user.nickname,
-        action="file_added", detail={"attachment_id": att.id, "filename": safe_filename, "size": total},
-    )
-    db.commit()
+    # write_text (disk-full) or commit (SQLite busy / disk-full at WAL checkpoint,
+    # which rolls the row back) can orphan final_path + the full-text sidecar with
+    # no DB row and no GC — unlink before re-raising. Same orphan family as the
+    # drive/meetings finalizers.
+    full_text_written: Path | None = None
+    try:
+        if full:
+            full_path = _full_text_path(req_id, att.id)
+            full_path.write_text(full, encoding="utf-8")
+            full_text_written = full_path
+            att.parsed_text_path = str(full_path)
+        log_activity(
+            db, requirement_id=r.id, actor_nickname=user.nickname,
+            action="file_added", detail={"attachment_id": att.id, "filename": safe_filename, "size": total},
+        )
+        db.commit()
+    except BaseException:
+        final_path.unlink(missing_ok=True)
+        if full_text_written is not None:
+            full_text_written.unlink(missing_ok=True)
+        raise
     db.refresh(att)
 
     shutil.rmtree(pdir, ignore_errors=True)
@@ -325,16 +336,25 @@ async def upload_simple(
     db.add(att)
     db.flush()
 
-    if full:
-        full_path = _full_text_path(r.id, att.id)
-        full_path.write_text(full, encoding="utf-8")
-        att.parsed_text_path = str(full_path)
-
-    log_activity(
-        db, requirement_id=r.id, actor_nickname=user.nickname,
-        action="file_added", detail={"attachment_id": att.id, "filename": safe_filename, "size": total},
-    )
-    db.commit()
+    # Same orphan-family guard as finalize_upload (write_text / commit failure
+    # must not strand final_path + the full-text sidecar).
+    full_text_written: Path | None = None
+    try:
+        if full:
+            full_path = _full_text_path(r.id, att.id)
+            full_path.write_text(full, encoding="utf-8")
+            full_text_written = full_path
+            att.parsed_text_path = str(full_path)
+        log_activity(
+            db, requirement_id=r.id, actor_nickname=user.nickname,
+            action="file_added", detail={"attachment_id": att.id, "filename": safe_filename, "size": total},
+        )
+        db.commit()
+    except BaseException:
+        final_path.unlink(missing_ok=True)
+        if full_text_written is not None:
+            full_text_written.unlink(missing_ok=True)
+        raise
     db.refresh(att)
 
     return AttachmentOut(
