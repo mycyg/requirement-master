@@ -285,7 +285,11 @@ def main() -> None:
         if not args.no_restart:
             print("\n== Restarting yqgl-web ==")
             sudo(client, "systemctl restart yqgl-web.service")
-            run(client, "sleep 1 && curl -fsS http://127.0.0.1:8080/api/health")
+            # Poll health with retries — uvicorn needs a few seconds to bind a
+            # fresh socket after restart. The old single `sleep 1 && curl` raced
+            # the boot and false-tripped the rollback below on EVERY deploy
+            # (curl rc=7 before the worker was listening).
+            run(client, "for i in $(seq 1 20); do curl -fsS http://127.0.0.1:8080/api/health >/dev/null 2>&1 && { echo 'health ok'; exit 0; }; sleep 1; done; echo 'health check failed after 20s'; exit 1")
         sudo(client, f"rm -rf {REMOTE_APP_OLD} {REMOTE_CLIENT_OLD} {REMOTE_DOWNLOADS_OLD}", check=False)
         rollback_needed = False
     except Exception:
