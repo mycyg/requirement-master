@@ -86,6 +86,9 @@ Drop in audio or text → a background job shows a progress bar → ASR transcri
 **🔎 Knowledge base (search without a vector DB)**
 This project deliberately skips embeddings. The backend mashes projects, requirements, meetings, comments, workspaces, parsed drive text, and delivery docs into a Markdown corpus; search and the Q&A agent run on **controlled grep**, and answers **must cite evidence.** If it's not there, it says so — it will never feed you "I feel like it's probably this."
 
+**💬 Floating AI assistant**
+A bubble lives in the bottom-right corner of both the claim and dispatch pages; click it for a chat window: ask "how does this feature work," get project answers grounded in the project's own material (grep-cited), or turn a one-line idea **straight into a requirement draft** — confirm it and it flows into the clarify flow, no form-filling required.
+
 **📊 Planning / notifications / health**
 Planning shows each person's open tasks, estimated hours, overdue, blocked, and load; the notification center splits unread/read with deep links, the desktop fires OS notifications for key events, and the web pops live toasts; health tracks overdue, blocked, unclaimed, rework rate, change count, throughput, and average cycle time.
 
@@ -123,7 +126,7 @@ It drops a 需求管理大师 shortcut in the Start Menu and on the Desktop, wri
 
 **macOS native build** — already published. Just hit the **macOS 客户端** button in the download banner at the top of the web app. Windows folks click Windows, Mac folks click macOS; stop shoving `.exe` files into a Mac and chanting incantations.
 
-> The macOS build is **Universal** (Apple Silicon + Intel), cross-compiled on a macOS runner in GitHub Actions (a Windows box can't produce it — Apple's toolchain insists on running on a Mac). The current download banner defaults to Release [`client-macos-v0.3.3`](https://github.com/mycyg/requirement-master/releases/tag/client-macos-v0.3.3).
+> The macOS build is **Universal** (Apple Silicon + Intel), cross-compiled on a macOS runner in GitHub Actions (a Windows box can't produce it — Apple's toolchain insists on running on a Mac). The current download banner defaults to Release [`client-macos-v0.3.4`](https://github.com/mycyg/requirement-master/releases/tag/client-macos-v0.3.4).
 > ⚠️ It's an **unsigned test build** — Gatekeeper blocks the first open, so **right-click → Open** for internal testing. Want a frictionless double-click? That takes a paid Apple Developer signature + notarization. The Apple tax — you know the deal.
 
 **Linux / macOS helper script:**
@@ -141,9 +144,11 @@ Mostly for install/launch help; the full frosted-glass desktop experience is the
 Four steps and you're working:
 
 1. Enter the server IP, e.g. `<server-ip>`
-2. Pick a nickname
+2. Pick a nickname (admins also need an admin secret on a new device — see below)
 3. Choose a local work folder
 4. Finish device registration
+
+> **Logging in as admin**: identity on the LAN is just a nickname, so the **admin** account (which can delete users / grant roles / reindex the knowledge base) has an extra secret gate — on a **new device**, logging in with the admin nickname requires `ADMIN_CLAIM_SECRET` (set in the server `.env` at deploy time, shared only with the admin). Already-registered devices keep logging in via their client token; normal nicknames are unaffected.
 
 Drive sync currently offers **Off / Download-only**; two-way sync is in protective beta — file sync done right is a productivity tool, done wrong it's disk fireworks, so we're playing it safe.
 

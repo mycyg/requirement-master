@@ -86,6 +86,9 @@
 **🔎 知识库（不搞向量库也能搜）**
 本项目偏不走 embedding 那套。后端把项目、需求、会议、留言、工作区、网盘解析文本、交付文档全揉成 Markdown 语料；搜索和 Agent 问答基于**受控 grep**，答案**必须给证据**。搜不到就老老实实说搜不到，绝不跟你「我感觉应该是这样」。
 
+**💬 悬浮 AI 助理**
+接活 / 派活两个页面右下角常驻一个气泡，点开就是对话窗：问「这功能怎么用」、基于项目资料答疑（grep 取证），或者把你一句话的想法**直接整理成需求草稿**——确认后接着走澄清流程，不用自己一格一格填表。
+
 **📊 排期 / 通知 / 健康度**
 排期看每个人手上几个活、估了多少工时、逾期没、卡住没、负载多重；通知中心分未读/已读、点了能跳转，本地端关键事弹系统通知，Web 端实时弹 toast；健康度盯逾期、阻塞、无人接、返工率、变更数、吞吐量、平均周期。
 
@@ -123,7 +126,7 @@ powershell -ExecutionPolicy Bypass -c "iwr -UseBasicParsing http://<服务器IP>
 
 **macOS 原生包**——已经发布了，直接去 Web 顶部那条下载横幅点 **macOS 客户端** 就行。Windows 老哥点 Windows，Mac 老哥点 macOS，别再把 `.exe` 硬塞进 Mac 里念经了。
 
-> macOS 包是 **Universal**（Apple Silicon + Intel 通吃），在 GitHub Actions 的 macOS runner 上交叉编译（Windows 本地搓不出来，苹果工具链非得在 Mac 上跑）。当前下载横幅默认指向 Release [`client-macos-v0.3.3`](https://github.com/mycyg/requirement-master/releases/tag/client-macos-v0.3.3)。
+> macOS 包是 **Universal**（Apple Silicon + Intel 通吃），在 GitHub Actions 的 macOS runner 上交叉编译（Windows 本地搓不出来，苹果工具链非得在 Mac 上跑）。当前下载横幅默认指向 Release [`client-macos-v0.3.4`](https://github.com/mycyg/requirement-master/releases/tag/client-macos-v0.3.4)。
 > ⚠️ 这是**未签名测试包**，第一次打开会被 Gatekeeper 拦，内网测试**右键 → 打开**就过。想双击丝滑打开，得花钱买 Apple 开发者证书签名 + 公证。苹果税，懂的都懂。
 
 **Linux / macOS 辅助脚本**：
@@ -141,9 +144,11 @@ curl -fsSL http://<服务器IP>:8080/client/install.sh | bash
 四步走完就能干活：
 
 1. 填服务端 IP，比如 `<服务器IP>`
-2. 填个昵称
+2. 填个昵称（管理员在新设备上还要填一道管理员口令，见下）
 3. 选本地工作目录
 4. 完成设备注册
+
+> **管理员账号怎么登**：内网是昵称身份，所以**管理员**账号（能删用户 / 授权限 / 重建知识库）单独加了一道口令闸——**在新设备**用管理员昵称登录时要填 `ADMIN_CLAIM_SECRET`（部署时在服务端 `.env` 里设，只告诉管理员本人）。已登记过的设备凭 client token 继续登录，不用每次填；普通昵称完全不受影响。
 
 项目网盘同步目前只开 **关 / 仅下载**，双向同步还在保护性内测——文件同步这东西做对了叫效率工具，做歪了叫硬盘烟花，稳一点。
 
