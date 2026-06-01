@@ -34,6 +34,7 @@ class DeliveryOut(BaseModel):
     delivery_doc_md: str | None
     notes: str | None
     submitted_by_nickname: str
+    review_passed: bool  # False = AI 产出但未通过复审,作为草稿保留(止损)
     created_at: datetime
     files: list[dict]  # [{name, size}]
 
@@ -108,6 +109,7 @@ def list_deliveries(req_id: str, db: Session = Depends(get_db), user: User = Dep
             package_size=d.package_size, package_sha256=d.package_sha256,
             file_count=d.file_count, delivery_doc_md=d.delivery_doc_md,
             notes=d.notes, submitted_by_nickname=d.submitted_by_nickname,
+            review_passed=bool(getattr(d, "review_passed", True)),
             created_at=d.created_at, files=_zip_filelist(d.package_path, d.package_sha256),
         )
         for d in rows
@@ -124,6 +126,7 @@ class ProjectDeliveryOut(BaseModel):
     package_size: int
     file_count: int
     submitted_by_nickname: str
+    review_passed: bool
     created_at: datetime
     # NOTE: no per-file `files` list here. The project-drive deliverables view
     # (the only consumer) renders code/title/status/round/file_count/size only,
@@ -167,6 +170,7 @@ def list_project_deliveries(
             requirement_status=r.status, round=d.round,
             package_size=d.package_size, file_count=d.file_count,
             submitted_by_nickname=d.submitted_by_nickname,
+            review_passed=bool(getattr(d, "review_passed", True)),
             created_at=d.created_at,
         ))
     out.sort(key=lambda x: x.created_at, reverse=True)

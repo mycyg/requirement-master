@@ -44,6 +44,12 @@ MEETING_INSIGHT_COLUMNS: dict[str, str] = {
     "created_requirement_id": "VARCHAR(32)",
 }
 
+DELIVERY_COLUMNS: dict[str, str] = {
+    # AI 复审止损:复审未通过但有产物时仍打包成交付(review_passed=0),供人工参考。
+    # 既有交付(人工 / 复审通过)按默认 1 处理。
+    "review_passed": "BOOLEAN DEFAULT 1 NOT NULL",
+}
+
 
 def ensure_runtime_schema(engine: Engine) -> None:
     if engine.dialect.name != "sqlite":
@@ -99,6 +105,14 @@ def ensure_runtime_schema(engine: Engine) -> None:
             WHERE owner_user_id IS NULL
         """))
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_projects_owner_user_id ON projects (owner_user_id)"))
+
+        delivery_existing = {
+            row[1]
+            for row in conn.execute(text("PRAGMA table_info(deliveries)")).fetchall()
+        }
+        for name, ddl in DELIVERY_COLUMNS.items():
+            if name not in delivery_existing:
+                conn.execute(text(f"ALTER TABLE deliveries ADD COLUMN {name} {ddl}"))
 
         conn.execute(text("""
             CREATE TABLE IF NOT EXISTS client_devices (

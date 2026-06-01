@@ -37,17 +37,29 @@ def _looks_english(text: str) -> bool:
     return letters > cjk * 2
 
 
-def _auto_delivery_doc(summary_md: str, notes: str, seconds: float, file_count: int, review_reason: str) -> str:
+def _auto_delivery_doc(
+    summary_md: str, notes: str, seconds: float, file_count: int,
+    review_reason: str, *, review_passed: bool = True,
+) -> str:
     if _looks_english(summary_md + notes + review_reason):
+        banner = "" if review_passed else (
+            "> ⚠️ This delivery did NOT pass the AI quality review. It is kept as a "
+            "draft for human reference — verify it before relying on it.\n\n"
+        )
         return (
+            f"{banner}"
             f"## Delivery Overview\nThis round was completed automatically by AI ({settings.llm_model}). {notes}\n\n"
             f"## Processing Time\n{seconds:.1f} seconds, {file_count} delivered files.\n\n"
-            f"## Review\n{review_reason}\n"
+            f"## Review ({'passed' if review_passed else 'NOT passed'})\n{review_reason}\n"
         )
+    banner = "" if review_passed else (
+        "> ⚠️ 此交付未通过 AI 复审，仅作为草稿供人工参考，请核对后再决定是否采用。\n\n"
+    )
     return (
+        f"{banner}"
         f"## 交付概述\n本轮由 AI ({settings.llm_model}) 自动完成。{notes}\n\n"
         f"## 处理时长\n{seconds:.1f} 秒，共 {file_count} 个交付文件\n\n"
-        f"## 复审\n{review_reason}\n"
+        f"## 复审（{'通过' if review_passed else '未通过'}）\n{review_reason}\n"
     )
 
 
@@ -158,7 +170,14 @@ async def _run_and_finalize(req_id: str, title: str, summary_md: str, actor: str
         if not r:
             return
 
-        if outcome.success:
+        # AI produced a usable result if the worker finished AND left files.
+        # `outcome.success` additionally requires the LLM review to pass. When the
+        # worker succeeded but review FAILED, we still package the output as a
+        # delivery flagged `review_passed=False` (salvage / 止损): the human gets
+        # the AI's work + the review's objection instead of starting from zero.
+        salvage = (not outcome.success) and outcome.agent_succeeded and outcome.file_count > 0
+        if outcome.success or salvage:
+            review_passed = outcome.success  # True = clean pass; False = salvaged draft
             # Race check FIRST — if the requirement was cancelled while AI ran,
             # don't write a zip, don't add a Delivery row, don't clobber state.
             # Also short-circuit the job into "succeeded but skipped" so the
@@ -199,7 +218,10 @@ async def _run_and_finalize(req_id: str, title: str, summary_md: str, actor: str
                         file_count += 1
             size = pkg_path.stat().st_size
 
-            doc = _auto_delivery_doc(summary_md, outcome.notes, outcome.seconds, file_count, outcome.review_reason)
+            doc = _auto_delivery_doc(
+                summary_md, outcome.notes, outcome.seconds, file_count,
+                outcome.review_reason, review_passed=review_passed,
+            )
 
             d = Delivery(
                 requirement_id=req_id, round=round_num,
@@ -207,6 +229,7 @@ async def _run_and_finalize(req_id: str, title: str, summary_md: str, actor: str
                 package_sha256=sha.hexdigest(), file_count=file_count,
                 delivery_doc_md=doc, notes=outcome.notes,
                 submitted_by_nickname=f"AI ({settings.llm_model})",
+                review_passed=review_passed,
             )
             db.add(d)
             r.status = "delivered"
@@ -215,7 +238,13 @@ async def _run_and_finalize(req_id: str, title: str, summary_md: str, actor: str
             log_activity(
                 db, requirement_id=req_id, actor_nickname=f"AI ({settings.llm_model})",
                 action="ai_delivered",
-                detail={"round": round_num, "files": file_count, "seconds": outcome.seconds},
+                detail={
+                    "round": round_num, "files": file_count, "seconds": outcome.seconds,
+                    "review_passed": review_passed,
+                    # Surface WHY review objected on a salvaged draft so the human
+                    # sees the reason inline in the activity timeline.
+                    **({} if review_passed else {"review_reason": outcome.review_reason}),
+                },
             )
             # Synthesize a User stand-in so the lifecycle helper can format
             # the body as "AI ({model}) 提交了交付物" — the id won't match any
@@ -227,7 +256,12 @@ async def _run_and_finalize(req_id: str, title: str, summary_md: str, actor: str
             if job_id:
                 job = db.query(BackgroundJob).filter(BackgroundJob.id == job_id).first()
                 if job:
-                    update_job(db, job, status="succeeded", progress_percent=100, message="AI 自动处理已交付", result_ref=req_id)
+                    update_job(
+                        db, job, status="succeeded", progress_percent=100,
+                        message=("AI 自动处理已交付" if review_passed
+                                 else "AI 已产出，但未通过复审，已作为草稿交付待人工复核"),
+                        result_ref=req_id,
+                    )
                     db.commit()
                     await publish_job(job)
 
@@ -235,17 +269,21 @@ async def _run_and_finalize(req_id: str, title: str, summary_md: str, actor: str
             await bus.publish(f"req:{req_id}", "requirement.updated", {"status": "delivered"})
             await bus.publish("all", "requirement.updated", {"requirement_id": req_id, "status": "delivered"})
         else:
-            # Failure → revert to ready, leave breadcrumbs. BUT only if the
-            # requirement is still in `ai_processing` — the user could have
-            # cancelled mid-AI (cancelled is terminal); blindly writing
-            # `ready` would resurrect a cancelled requirement.
+            # Hard failure → no usable output (worker crashed / timed out / left
+            # the outputs dir empty). Revert to ready, leave breadcrumbs. BUT only
+            # if the requirement is still in `ai_processing` — the user could have
+            # cancelled mid-AI (cancelled is terminal); blindly writing `ready`
+            # would resurrect a cancelled requirement.
             reverted_to_ready = r.status == "ai_processing"
             if reverted_to_ready:
                 r.status = "ready"
             log_activity(
                 db, requirement_id=req_id, actor_nickname=actor,
                 action="ai_failed",
-                detail={"reason": outcome.reason, "notes": outcome.notes, "seconds": outcome.seconds},
+                detail={
+                    "reason": outcome.reason, "notes": outcome.notes,
+                    "seconds": outcome.seconds, "review_reason": outcome.review_reason,
+                },
             )
             db.commit()
             if job_id:
@@ -258,6 +296,7 @@ async def _run_and_finalize(req_id: str, title: str, summary_md: str, actor: str
             # stream sees it) — safe to send regardless of the revert.
             await bus.publish(f"req:{req_id}", "ai.failed", {
                 "reason": outcome.reason, "notes": outcome.notes,
+                "review_reason": outcome.review_reason,
             })
             # The "ready" broadcasts (esp. `requirement.ready`, which pops a
             # "新工单来了" toast + OS notification on EVERY desktop worker) must
@@ -274,7 +313,7 @@ async def _run_and_finalize(req_id: str, title: str, summary_md: str, actor: str
             # leave workdir for inspection; don't delete on failure
             return
 
-        # success → workdir already zipped; we can keep or remove
+        # delivered (clean or salvaged) → workdir already zipped; remove it
         shutil.rmtree(workdir, ignore_errors=True)
     except Exception as e:
         # The post-LLM finalization (zip packaging, Delivery insert, commit)

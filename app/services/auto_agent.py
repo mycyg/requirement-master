@@ -535,6 +535,14 @@ def _result(success: bool, reason: str, notes: str, turn: int, started: float, w
 REVIEW_SYSTEM = """You are a quality reviewer. You will receive a requirement and the files produced by an AI worker.
 Judge whether the deliverables truly satisfy the requirement.
 
+IMPORTANT — the file contents shown to you may be TRUNCATED: you usually see only
+the beginning of each file, and only the first files are listed. Truncation is NOT
+evidence that content is missing. Do NOT fail a deliverable merely because a file
+appears cut off, a list looks incomplete, or a later section is not shown. Judge by
+what IS present. Only fail when there is positive evidence the work is wrong,
+off-topic, or clearly missing a core artifact the requirement explicitly demands.
+When in doubt, pass.
+
 Output exactly one JSON object and no extra text:
 {"meets_requirement": true/false, "reason": "..."}
 
@@ -546,12 +554,27 @@ async def llm_review(req_title: str, summary_md: str, workdir: Path) -> tuple[bo
     review_root = workdir / "outputs"
     files = sorted(p for p in review_root.rglob("*") if p.is_file()) if review_root.exists() else []
     chunks = []
-    for p in files[:20]:  # cap
+    # Show much more per file than before (was 2000 chars / 20 files). A complete
+    # multi-section deliverable (e.g. a 9-stage SOP HTML) blew past 2000 chars, so
+    # the reviewer only saw boilerplate/CSS and false-rejected it as "incomplete".
+    # Per-file 6000 chars, up to 30 files, total budget ~120K chars to stay in
+    # context. Truncation is labelled so the reviewer (per REVIEW_SYSTEM) won't
+    # treat a cut-off file as missing content.
+    budget = 120_000
+    for p in files[:30]:
+        rel = p.relative_to(review_root).as_posix()
+        if budget <= 0:
+            chunks.append(f"### {rel} ({p.stat().st_size}B) — (omitted: review size budget reached)")
+            continue
         try:
-            text = p.read_text(encoding="utf-8")[:2000]
+            raw = p.read_text(encoding="utf-8")
         except Exception:
-            text = "(binary or unreadable)"
-        chunks.append(f"### {p.relative_to(review_root).as_posix()} ({p.stat().st_size}B)\n```\n{text}\n```")
+            chunks.append(f"### {rel} ({p.stat().st_size}B)\n```\n(binary or unreadable)\n```")
+            continue
+        shown = raw[: min(6000, budget)]
+        budget -= len(shown)
+        trunc = " — TRUNCATED, showing the first part only" if len(raw) > len(shown) else ""
+        chunks.append(f"### {rel} ({p.stat().st_size}B){trunc}\n```\n{shown}\n```")
     file_dump = "\n\n".join(chunks) or "(no files)"
 
     try:
@@ -591,6 +614,7 @@ async def llm_review(req_title: str, summary_md: str, workdir: Path) -> tuple[bo
 @dataclass
 class AutoOutcome:
     success: bool
+    agent_succeeded: bool  # did the worker finish & leave output, BEFORE review?
     reason: str
     notes: str
     review_passed: bool
@@ -643,7 +667,7 @@ async def auto_process(
     )
     if not result.success:
         return AutoOutcome(
-            success=False, reason=result.reason, notes=result.notes,
+            success=False, agent_succeeded=False, reason=result.reason, notes=result.notes,
             review_passed=False, review_reason="(跳过复审，agent 阶段已失败)",
             workdir=str(workdir), file_count=result.file_count, seconds=result.seconds,
         )
@@ -651,6 +675,7 @@ async def auto_process(
     passed, why = await llm_review(req_title, summary_md, workdir)
     final = AutoOutcome(
         success=result.success and passed,
+        agent_succeeded=result.success,
         reason=("LLM 复审通过" if passed else "LLM 复审不通过") if result.success else result.reason,
         notes=result.notes,
         review_passed=passed,

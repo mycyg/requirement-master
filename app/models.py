@@ -528,6 +528,9 @@ class Delivery(Base, TimestampMixin):
     delivery_doc_md: Mapped[Optional[str]] = mapped_column(Text)
     notes: Mapped[Optional[str]] = mapped_column(Text)
     submitted_by_nickname: Mapped[str] = mapped_column(String(64), nullable=False)
+    # AI 复审结论。True = 复审通过 / 人工交付(默认);False = AI 有产物但复审未通过,
+    # 仍打包保留供人工参考(止损,见 routers/auto.py 的 salvage 分支)。
+    review_passed: Mapped[bool] = mapped_column(default=True, nullable=False)
 
     requirement: Mapped[Requirement] = relationship(back_populates="deliveries")
 
