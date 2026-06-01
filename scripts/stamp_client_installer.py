@@ -72,12 +72,22 @@ def iter_source_files():
                 yield path
 
 
+def _normalized_bytes(path: Path) -> bytes:
+    # Normalize CRLF -> LF so the source hash is line-ending-agnostic. GitHub's
+    # windows-latest runner checks the source out as CRLF while the dev box is
+    # LF; an un-normalized hash would never match across the two, so deploy.py
+    # rejected every CI-built installer as "stale" (needing a manual re-stamp).
+    # Binary files (icons) are stored identically by git on both ends, so the
+    # replace is a harmless no-op for matching there.
+    return path.read_bytes().replace(b"\r\n", b"\n")
+
+
 def source_hash() -> str:
     digest = hashlib.sha256()
     for path in iter_source_files():
         digest.update(path.relative_to(ROOT).as_posix().encode("utf-8"))
         digest.update(b"\0")
-        digest.update(path.read_bytes())
+        digest.update(_normalized_bytes(path))
         digest.update(b"\0")
     return digest.hexdigest()
 

@@ -102,7 +102,12 @@ def current_client_source_hash() -> str:
         rel = path.relative_to(ROOT).as_posix()
         digest.update(rel.encode("utf-8"))
         digest.update(b"\0")
-        digest.update(path.read_bytes())
+        # CRLF -> LF: the CI Windows runner checks source out as CRLF while the
+        # dev box is LF. Without this the hash never matches the installer's
+        # sidecar (stamped on the runner) and every CI-built installer is
+        # wrongly rejected as stale. Must stay in lock-step with
+        # stamp_client_installer.source_hash().
+        digest.update(path.read_bytes().replace(b"\r\n", b"\n"))
         digest.update(b"\0")
     return digest.hexdigest()
 
