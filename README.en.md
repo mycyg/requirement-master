@@ -126,7 +126,7 @@ It drops a 需求管理大师 shortcut in the Start Menu and on the Desktop, wri
 
 **macOS native build** — already published. Just hit the **macOS 客户端** button in the download banner at the top of the web app. Windows folks click Windows, Mac folks click macOS; stop shoving `.exe` files into a Mac and chanting incantations.
 
-> The macOS build is **Universal** (Apple Silicon + Intel), cross-compiled on a macOS runner in GitHub Actions (a Windows box can't produce it — Apple's toolchain insists on running on a Mac). The current download banner defaults to Release [`client-macos-v0.3.4`](https://github.com/mycyg/requirement-master/releases/tag/client-macos-v0.3.4).
+> The macOS build is **Universal** (Apple Silicon + Intel), cross-compiled on a macOS runner in GitHub Actions (a Windows box can't produce it — Apple's toolchain insists on running on a Mac). The current download banner defaults to Release [`client-macos-v0.3.5`](https://github.com/mycyg/requirement-master/releases/tag/client-macos-v0.3.5).
 > ⚠️ It's an **unsigned test build** — Gatekeeper blocks the first open, so **right-click → Open** for internal testing. Want a frictionless double-click? That takes a paid Apple Developer signature + notarization. The Apple tax — you know the deal.
 
 **Linux / macOS helper script:**

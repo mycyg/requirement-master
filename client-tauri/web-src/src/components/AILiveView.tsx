@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Bot, CheckCircle2, CircleAlert, Loader2, Terminal, Wrench } from "lucide-react";
 import type { PushEvent } from "@yqgl/shared";
 
@@ -11,10 +11,22 @@ import type { PushEvent } from "@yqgl/shared";
 export function AILiveView({ events }: { events: PushEvent[] }) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const aiEvents = events.filter((e) => e.event.startsWith("ai."));
+  const mountedAtRef = useRef(Date.now());
+  const [now, setNow] = useState(() => Date.now());
+  // Tick once a second so the "elapsed" counter in the waiting row stays live.
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight });
   }, [aiEvents.length]);
+
+  const lastEv = aiEvents.length ? aiEvents[aiEvents.length - 1] : null;
+  const terminal = lastEv?.event === "ai.done" || lastEv?.event === "ai.failed";
+  const waitedSince = lastEv?.at ?? mountedAtRef.current;
+  const waitedSec = Math.max(0, Math.round((now - waitedSince) / 1000));
 
   return (
     <div className="glass-sunken rounded-md p-4">
@@ -26,7 +38,22 @@ export function AILiveView({ events }: { events: PushEvent[] }) {
         {aiEvents.map((e, i) => (
           <Line key={i} ev={e} />
         ))}
-        {aiEvents.length === 0 && <div className="text-ink-faint">AI 助理准备中…</div>}
+        {/* Active waiting row — never a dead "准备中". A spinner + live elapsed
+            seconds (resets each time a new ai.* event lands) shows it's working,
+            and after a minute a gentle hint reassures the user it'll auto-update
+            so they don't think it froze. Hidden once a terminal event lands (the
+            page flips out of ai_processing right after). */}
+        {!terminal && (
+          <div className="flex items-start gap-2 text-ink-muted">
+            <Loader2 className="mt-0.5 h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            <span>
+              {aiEvents.length === 0 ? "AI 正在启动并处理，请稍候" : "等待 AI 下一步"}（已 {waitedSec}s）
+              {waitedSec >= 60 && (
+                <span className="text-warn"> · 处理较久，完成会自动更新，也可先去忙别的</span>
+              )}
+            </span>
+          </div>
+        )}
       </div>
     </div>
   );

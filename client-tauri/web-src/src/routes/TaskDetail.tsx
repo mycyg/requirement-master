@@ -28,6 +28,7 @@ import type { Requirement, RequirementWorkspace } from "@yqgl/shared";
 import { DeliveryWizard } from "@/components/DeliveryWizard";
 import { ActionRailDispatch } from "@/components/ActionRailDispatch";
 import { AILiveView } from "@/components/AILiveView";
+import { CommentsPanel, ActivityTimeline } from "@/components/RequirementDiscussion";
 import {
   hasActiveManualAttachmentUpload,
   useManualAttachmentUploadBusy,
@@ -398,10 +399,10 @@ export function TaskDetail() {
                 )}
               </TabsPanel>
               <TabsPanel value="comments" className="mt-4">
-                <EmptyState title="评论" description="评论列表 — 待对接 /api/requirements/{id}/comments" />
+                {tab === "comments" && <CommentsPanel reqId={id} />}
               </TabsPanel>
               <TabsPanel value="activity" className="mt-4">
-                <EmptyState title="活动" description="活动时间轴 — 待对接 /api/requirements/{id}/activity" />
+                {tab === "activity" && <ActivityTimeline reqId={id} />}
               </TabsPanel>
             </Tabs>
           </Card>

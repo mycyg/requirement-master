@@ -18,7 +18,7 @@ from db import SessionLocal
 from models import Requirement
 from services.permissions import can_view_requirement_record
 from services.presence import mark_stream_closed, mark_stream_open
-from services.push_bus import stream
+from services.push_bus import bus, stream
 
 router = APIRouter(prefix="/api/push", tags=["push"])
 
@@ -39,6 +39,13 @@ async def _gen(request: Request, topic: str, user: StreamUser):
     try:
         # initial ack
         yield _sse("connected", {"topic": topic})
+        # Replay the latest AI progress event so a client that opened this
+        # stream AFTER auto_process started immediately shows the real state
+        # (e.g. "第 N 轮思考") instead of a blank "准备中". Only req:<id> topics
+        # ever retain one; cleared on ai.done/ai.failed.
+        last = bus.last_ai(topic)
+        if last is not None:
+            yield _sse(last.type, last.data)
         async for ev in stream(topic):
             if await request.is_disconnected():
                 return
