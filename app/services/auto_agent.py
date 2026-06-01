@@ -34,7 +34,9 @@ logger = logging.getLogger("yqgl.auto_agent")
 _client = AsyncAnthropic(base_url=settings.llm_base_url, api_key=settings.llm_api_key)
 
 MAX_TURNS = 15
-TOTAL_TIMEOUT_DEFAULT = 5 * 60  # 5 minutes
+TOTAL_TIMEOUT_DEFAULT = 30 * 60  # 30 minutes — heavy "full deliverable" tasks
+                                 # (e.g. a multi-doc SOP package on slower DeepSeek
+                                 # v4-pro) routinely need >5 min across 10+ turns.
 MAX_SANDBOX_FILES = 800
 MAX_SANDBOX_BYTES = 200 * 1024 * 1024
 COMMAND_TIMEOUT = 45
@@ -421,7 +423,11 @@ async def run_auto(
 
                 resp = await asyncio.wait_for(
                     _do_call(),
-                    timeout=max(30, timeout - int(time.monotonic() - started)),
+                    # Per-call floor 180s: near the deadline a single heavy DeepSeek
+                    # generation (up to 32k tokens) routinely needs well over the old
+                    # 30s floor, which starved the last call and surfaced as
+                    # "单轮 LLM 调用超时" at ~330s. 180s lets a big generation finish.
+                    timeout=max(180, timeout - int(time.monotonic() - started)),
                 )
             except asyncio.TimeoutError:
                 return _result(False, "单轮 LLM 调用超时", "llm_timeout", turn, started, workdir)
