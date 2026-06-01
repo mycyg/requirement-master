@@ -38,7 +38,7 @@ class Settings(BaseSettings):
         "client-macos-v0.3.4/"
         "yqgl-client-macos-universal-unsigned.dmg"
     )
-    macos_client_size_bytes: int = 13439451
+    macos_client_size_bytes: int = 13916452
 
     cors_allow_origins: list[str] = ["*"]
 
