@@ -1,6 +1,11 @@
 [Unit]
 Description=YQGL CosyVoice TTS FastAPI server
 After=network.target
+# Bound restart storms: give up only if it fails 5x within 200s (a real
+# startup crash). The every-few-hours stray SIGTERM is 1 restart per event,
+# so it never trips this and always self-heals.
+StartLimitIntervalSec=200
+StartLimitBurst=5
 
 [Service]
 User={{USER}}
@@ -10,7 +15,11 @@ Environment=COSY_ROOT={{HOME}}/CosyVoice
 Environment=COSY_MODEL_DIR={{HOME}}/CosyVoice/pretrained_models/Fun-CosyVoice3-0.5B
 Environment=COSY_DEFAULT_VOICE=male
 ExecStart={{PY313}} -m uvicorn server:app --host 127.0.0.1 --port 8002 --workers 1 --timeout-keep-alive 120
-Restart=on-failure
+# `always` (not on-failure): the uvicorn process gets a stray SIGTERM from an
+# unidentified source roughly twice a day (NOT `systemctl stop` — no "Stopping"
+# in the journal), which systemd treats as a clean exit, so on-failure left it
+# dead. `always` revives it on any exit except an explicit `systemctl stop`.
+Restart=always
 RestartSec=15
 StandardOutput=append:/srv/yqgl/data/tts.log
 StandardError=append:/srv/yqgl/data/tts.log
