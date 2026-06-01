@@ -35,10 +35,10 @@ class Settings(BaseSettings):
 
     macos_client_download_url: str = (
         "https://github.com/mycyg/requirement-master/releases/download/"
-        "client-macos-v0.3.5/"
+        "client-macos-v0.3.6/"
         "yqgl-client-macos-universal-unsigned.dmg"
     )
-    macos_client_size_bytes: int = 13915484
+    macos_client_size_bytes: int = 13923216
 
     cors_allow_origins: list[str] = ["*"]
 
