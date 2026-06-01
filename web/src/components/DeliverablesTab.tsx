@@ -114,9 +114,14 @@ export function DeliverablesTab({ req, canReview = false, onChange }: {
         <div key={d.id} className="paper-surface p-5">
           <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
             <div className="min-w-0">
-              <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.12em] text-stone-500">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-semibold uppercase tracking-[0.12em] text-stone-500">
                 <Package className="h-4 w-4" aria-hidden="true" />
                 第 {d.round} 轮交付
+                {d.review_passed === false && (
+                  <span className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-medium normal-case tracking-normal text-amber-700">
+                    未通过复审 · 草稿
+                  </span>
+                )}
               </div>
               <div className="mt-1 text-sm">
                 <b className="text-stone-900">{d.submitted_by_nickname}</b>

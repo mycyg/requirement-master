@@ -58,6 +58,7 @@ type ProjectDelivery = {
   package_size: number;
   file_count: number;
   submitted_by_nickname: string;
+  review_passed: boolean;
   created_at: string;
 };
 
@@ -683,6 +684,11 @@ export function ProjectDrive() {
                   <div className="flex items-center gap-2">
                     <span className="font-mono text-caption text-ink-faint">{d.requirement_code}</span>
                     <StatusBadge status={d.requirement_status} size="sm" />
+                    {d.review_passed === false && (
+                      <span className="rounded-full border border-warn/40 bg-warn/10 px-1.5 py-0.5 text-[10px] font-medium text-warn">
+                        未通过复审·草稿
+                      </span>
+                    )}
                   </div>
                   <div className="text-body-sm text-ink truncate">{d.requirement_title || "(未命名)"}</div>
                   <div className="text-caption text-ink-muted">

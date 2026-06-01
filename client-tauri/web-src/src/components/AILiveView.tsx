@@ -104,10 +104,13 @@ function Line({ ev }: { ev: PushEvent }) {
     );
   }
   if (ev.event === "ai.failed") {
+    // Prefer the reviewer's actual objection (review_reason) over the worker's
+    // self-notes — that's the "why" the user asked for.
+    const detail = d?.review_reason || d?.notes;
     return (
       <div className="flex gap-2 text-error">
         <CircleAlert className="mt-0.5 h-3.5 w-3.5" aria-hidden="true" />
-        <span>[{t}] {d?.reason} — {d?.notes}</span>
+        <span>[{t}] {d?.reason}{detail ? ` — ${detail}` : ""}</span>
       </div>
     );
   }

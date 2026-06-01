@@ -135,6 +135,60 @@ const ACTION_META: Record<string, { label: string; Icon: LucideIcon }> = {
   revision_requested: { label: "申请返工", Icon: RotateCcw },
 };
 
+// Friendly labels + formatting for activity `detail` payloads, so the timeline
+// shows readable rows instead of a raw JSON dump.
+const DETAIL_LABELS: Record<string, string> = {
+  reason: "结果",
+  review_reason: "复审意见",
+  notes: "AI 说明",
+  seconds: "耗时",
+  round: "轮次",
+  files: "文件数",
+  file_count: "文件数",
+  status: "状态",
+  from: "原状态",
+  to: "新状态",
+  filename: "文件",
+  review_passed: "复审",
+};
+const LONG_DETAIL_KEYS = new Set(["review_reason", "notes", "reason_md"]);
+
+function formatDetailValue(key: string, v: unknown): string {
+  if (v === null || v === undefined) return "";
+  if (key === "seconds") return `${Math.round(Number(v))} 秒`;
+  if (key === "round") return `第 ${v} 轮`;
+  if (key === "files" || key === "file_count") return `${v} 个`;
+  if (key === "review_passed") return v ? "通过" : "未通过";
+  if (typeof v === "object") return JSON.stringify(v);
+  return String(v);
+}
+
+/** Render an activity's detail as friendly labeled rows instead of raw JSON. */
+function ActivityDetail({ detail }: { detail: Record<string, unknown> | null }) {
+  if (!detail) return null;
+  const rows = Object.entries(detail)
+    .map(([k, v]) => ({ k, label: DETAIL_LABELS[k] ?? k, val: formatDetailValue(k, v), long: LONG_DETAIL_KEYS.has(k) }))
+    .filter((r) => r.val !== "");
+  if (rows.length === 0) return null;
+  return (
+    <dl className="mt-1.5 space-y-1 rounded-sm glass-sunken px-2.5 py-2 text-caption">
+      {rows.map((r) =>
+        r.long ? (
+          <div key={r.k}>
+            <dt className="text-ink-faint">{r.label}</dt>
+            <dd className="mt-0.5 whitespace-pre-wrap text-ink-soft">{r.val}</dd>
+          </div>
+        ) : (
+          <div key={r.k} className="flex gap-2">
+            <dt className="shrink-0 text-ink-faint">{r.label}</dt>
+            <dd className="min-w-0 break-words text-ink-soft">{r.val}</dd>
+          </div>
+        ),
+      )}
+    </dl>
+  );
+}
+
 /** Per-requirement activity timeline. Reads /api/requirements/{id}/activity. */
 export function ActivityTimeline({ reqId }: { reqId: string }) {
   const [items, setItems] = useState<Activity[] | null>(null);
@@ -166,19 +220,21 @@ export function ActivityTimeline({ reqId }: { reqId: string }) {
         try { detail = a.detail_json ? JSON.parse(a.detail_json) : null; } catch { /* ignore */ }
         const meta = ACTION_META[a.action] ?? { label: a.action, Icon: RefreshCw };
         const Icon = meta.Icon;
+        const label =
+          a.action === "ai_delivered" && detail?.review_passed === false
+            ? "AI 交付（未通过复审 · 草稿）"
+            : meta.label;
         return (
           <li key={a.id} className="relative">
             <span className="absolute -left-[27px] top-0.5 grid h-5 w-5 place-items-center rounded-full glass-sunken">
               <Icon className="h-3 w-3 text-ink-muted" aria-hidden="true" />
             </span>
             <div className="text-body-sm">
-              <span className="font-medium text-ink">{meta.label}</span>
+              <span className="font-medium text-ink">{label}</span>
               <span className="ml-2 text-caption text-ink-muted">by <b>{a.actor_nickname}</b></span>
               <span className="ml-2 text-caption text-ink-faint">{fmt(a.created_at)}</span>
             </div>
-            {detail && Object.keys(detail).length > 0 && (
-              <pre className="mt-1.5 overflow-auto whitespace-pre-wrap rounded-sm glass-sunken p-2 text-caption text-ink-muted">{JSON.stringify(detail, null, 2)}</pre>
-            )}
+            <ActivityDetail detail={detail} />
           </li>
         );
       })}

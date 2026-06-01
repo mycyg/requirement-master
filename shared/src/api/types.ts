@@ -272,6 +272,8 @@ export type Delivery = {
   delivery_doc_md: string | null;
   notes: string | null;
   submitted_by_nickname: string;
+  /** False = AI 有产出但未通过复审，作为草稿保留（止损）。旧数据缺省视为 true。 */
+  review_passed: boolean;
   created_at: string;
   files: { name: string; size: number }[];
 };
