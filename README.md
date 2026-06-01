@@ -126,7 +126,7 @@ powershell -ExecutionPolicy Bypass -c "iwr -UseBasicParsing http://<服务器IP>
 
 **macOS 原生包**——已经发布了，直接去 Web 顶部那条下载横幅点 **macOS 客户端** 就行。Windows 老哥点 Windows，Mac 老哥点 macOS，别再把 `.exe` 硬塞进 Mac 里念经了。
 
-> macOS 包是 **Universal**（Apple Silicon + Intel 通吃），在 GitHub Actions 的 macOS runner 上交叉编译（Windows 本地搓不出来，苹果工具链非得在 Mac 上跑）。当前下载横幅默认指向 Release [`client-macos-v0.3.5`](https://github.com/mycyg/requirement-master/releases/tag/client-macos-v0.3.5)。
+> macOS 包是 **Universal**（Apple Silicon + Intel 通吃），在 GitHub Actions 的 macOS runner 上交叉编译（Windows 本地搓不出来，苹果工具链非得在 Mac 上跑）。当前下载横幅默认指向 Release [`client-macos-v0.3.6`](https://github.com/mycyg/requirement-master/releases/tag/client-macos-v0.3.6)。
 > ⚠️ 这是**未签名测试包**，第一次打开会被 Gatekeeper 拦，内网测试**右键 → 打开**就过。想双击丝滑打开，得花钱买 Apple 开发者证书签名 + 公证。苹果税，懂的都懂。
 
 **Linux / macOS 辅助脚本**：
