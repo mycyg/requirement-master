@@ -12,6 +12,14 @@ import os
 import sys
 from pathlib import Path
 
+# Force UTF-8 stdout/stderr so printing a Chinese installer filename on a Windows
+# cp1252 console can't UnicodeEncodeError (would kill the CI build mid-stamp).
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
 ROOT = Path(__file__).resolve().parent.parent
 CLIENT_SOURCE_ROOTS = [
     ROOT / "client-tauri" / "web-src",

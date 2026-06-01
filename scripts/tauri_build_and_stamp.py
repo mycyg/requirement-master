@@ -7,6 +7,15 @@ import os
 import time
 from pathlib import Path
 
+# Windows CI consoles default to cp1252; the NSIS installer filename contains
+# Chinese ("需求管理大师_…"), so printing it would UnicodeEncodeError and kill an
+# otherwise-successful build. Force UTF-8 stdout/stderr.
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 

@@ -93,26 +93,28 @@
 
 ## 五分钟跑起来
 
+> **这是自托管的内网工具**：先把服务端部署到你自己的局域网服务器（见 [DEPLOY.md](DEPLOY.md)），再让同事装客户端。下面命令里的 `<服务器IP>` 换成你服务器的局域网地址（端口默认 `8080`）。
+
 **Web 端**——内网直接开：
 
 ```text
-http://192.168.5.53:8080/
+http://<服务器IP>:8080/
 ```
 
 提需求是项目级的，先进项目再点「新建需求」，地址长这样：
 
 ```text
-http://192.168.5.53:8080/p/<项目ID>/new
+http://<服务器IP>:8080/p/<项目ID>/new
 ```
 
 **Windows**——两种方式随便挑：
 
-浏览器开 http://192.168.5.53:8080/ ，顶部下载横幅点 **Windows 客户端**，下到的是 NSIS 安装包（Rust/Tauri 真客户端，不是老 Python 托盘），双击装。这个路径只装程序；第一次启动时填服务端 `192.168.5.53`、端口 `8080`。
+浏览器开 http://<服务器IP>:8080/ ，顶部下载横幅点 **Windows 客户端**，下到的是 NSIS 安装包（Rust/Tauri 真客户端，不是老 Python 托盘），双击装。这个路径只装程序；第一次启动时填服务端 `<服务器IP>`、端口 `8080`。
 
 最省事的是 PowerShell 一行装：会下载同一个安装包，并预写服务器和默认工作目录。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -c "iwr -UseBasicParsing http://192.168.5.53:8080/client/install.ps1 | iex"
+powershell -ExecutionPolicy Bypass -c "iwr -UseBasicParsing http://<服务器IP>:8080/client/install.ps1 | iex"
 ```
 
 装完在开始菜单和桌面都有「需求管理大师」快捷方式；PowerShell 安装路径会把服务器配置自动写好，托盘常驻。
@@ -127,7 +129,7 @@ powershell -ExecutionPolicy Bypass -c "iwr -UseBasicParsing http://192.168.5.53:
 **Linux / macOS 辅助脚本**：
 
 ```bash
-curl -fsSL http://192.168.5.53:8080/client/install.sh | bash
+curl -fsSL http://<服务器IP>:8080/client/install.sh | bash
 ```
 
 主要帮你装和启动；完整毛玻璃桌面体验还是以 Windows Tauri 客户端为准。
@@ -138,7 +140,7 @@ curl -fsSL http://192.168.5.53:8080/client/install.sh | bash
 
 四步走完就能干活：
 
-1. 填服务端 IP，比如 `192.168.5.53`
+1. 填服务端 IP，比如 `<服务器IP>`
 2. 填个昵称
 3. 选本地工作目录
 4. 完成设备注册
@@ -202,7 +204,7 @@ npm run tauri:build --workspace=client-tauri
 # 找不到 fresh installer 时 deploy.py 会在连接远端前硬失败，避免用户下载到 stale 客户端
 python scripts\deploy.py        # 先备份 /srv/yqgl/data，再上传 app/client + 重启 yqgl-web
 python scripts\deploy_web.py    # web/dist 原子切换，没有 404 窗口
-curl -f http://192.168.5.53:8080/api/health
+curl -f http://<服务器IP>:8080/api/health
 ```
 
 远端三个服务都应该是 active + enabled：

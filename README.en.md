@@ -93,26 +93,28 @@ Planning shows each person's open tasks, estimated hours, overdue, blocked, and 
 
 ## Running in five minutes
 
+> **This is a self-hosted LAN tool.** Deploy the server to your own LAN box first (see [DEPLOY.md](DEPLOY.md)), then have teammates install the client. Replace `<server-ip>` in the commands below with your server's LAN address (default port `8080`).
+
 **Web** — open it on the LAN:
 
 ```text
-http://192.168.5.53:8080/
+http://<server-ip>:8080/
 ```
 
 Requirements are project-scoped — open a project first, then click "New requirement." The URL looks like:
 
 ```text
-http://192.168.5.53:8080/p/<projectId>/new
+http://<server-ip>:8080/p/<projectId>/new
 ```
 
 **Windows** — two ways, take your pick:
 
-Easiest: open http://192.168.5.53:8080/ and hit **Windows 客户端** in the download banner up top — that's the NSIS installer (the real Rust/Tauri client, not the old Python tray). Double-click to install.
+Easiest: open http://<server-ip>:8080/ and hit **Windows 客户端** in the download banner up top — that's the NSIS installer (the real Rust/Tauri client, not the old Python tray). Double-click to install.
 
 Prefer the terminal? One PowerShell line does the same:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -c "iwr -UseBasicParsing http://192.168.5.53:8080/client/install.ps1 | iex"
+powershell -ExecutionPolicy Bypass -c "iwr -UseBasicParsing http://<server-ip>:8080/client/install.ps1 | iex"
 ```
 
 It drops a 需求管理大师 shortcut in the Start Menu and on the Desktop, writes your server config, and parks a tray icon.
@@ -127,7 +129,7 @@ It drops a 需求管理大师 shortcut in the Start Menu and on the Desktop, wri
 **Linux / macOS helper script:**
 
 ```bash
-curl -fsSL http://192.168.5.53:8080/client/install.sh | bash
+curl -fsSL http://<server-ip>:8080/client/install.sh | bash
 ```
 
 Mostly for install/launch help; the full frosted-glass desktop experience is the Windows Tauri client.
@@ -138,7 +140,7 @@ Mostly for install/launch help; the full frosted-glass desktop experience is the
 
 Four steps and you're working:
 
-1. Enter the server IP, e.g. `192.168.5.53`
+1. Enter the server IP, e.g. `<server-ip>`
 2. Pick a nickname
 3. Choose a local work folder
 4. Finish device registration
@@ -202,7 +204,7 @@ npm run tauri:build --workspace=client-tauri
 # If no fresh installer exists, deploy.py fails before connecting to the server
 python scripts\deploy.py        # backs up /srv/yqgl/data, then uploads app/client + restarts yqgl-web
 python scripts\deploy_web.py    # atomic web/dist swap, zero 404 window
-curl -f http://192.168.5.53:8080/api/health
+curl -f http://<server-ip>:8080/api/health
 ```
 
 All three remote services should be active + enabled:
