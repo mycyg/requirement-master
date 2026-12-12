@@ -11,7 +11,9 @@ Every software team runs this exact loop. Requirement Master exists to break it 
 
 No signups, no cloud, no wiring up eighteen SaaS tools. Stand up one box on your network and the whole team gets to work.
 
-![Rust frosted-glass client](screenshots/readme/rust-client-glass.png)
+![Rust frosted-glass client in Chinese](screenshots/readme/rust-client-glass.png)
+
+*Desktop workbench: claim requirements, track work and prepare deliveries. The current interface is in Chinese.*
 
 ---
 
@@ -52,17 +54,19 @@ Why can't the browser claim work? Because claiming/delivering has to be bound to
 
 ## Screenshots, because a README without them is a crime
 
+The screenshots show the current Chinese-language interface. English captions describe what each screen does.
+
 **Dispatch deck — who sent it, who took it, who signs off, who's on the hook, all in one screen**
-![Dispatch deck](screenshots/readme/dispatch-space.png)
+![Dispatch deck in the Chinese-language interface](screenshots/readme/dispatch-space.png)
 
 **New requirement — say it clearly first, then let people build**
-![New requirement](screenshots/readme/new-requirement.png)
+![New requirement in the Chinese-language interface](screenshots/readme/new-requirement.png)
 
 **Project drive — stop burying files 800 messages deep in chat**
-![Project drive](screenshots/readme/project-drive.png)
+![Project drive in the Chinese-language interface](screenshots/readme/project-drive.png)
 
 **Project health — know which requirement is about to blow up before the boss bangs the table**
-![Project health](screenshots/readme/project-health.png)
+![Project health in the Chinese-language interface](screenshots/readme/project-health.png)
 
 ---
 
